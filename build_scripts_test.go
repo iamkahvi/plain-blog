@@ -116,7 +116,13 @@ sync-setup)
 	mkdir "$vault"
 	;;
 sync-config)
-	[ "$*" = "sync-config --path $vault --mode pull-only --json" ]
+	[ "$2|$3|$4|$5|$6" = "--path|$vault|--mode|pull-only|--json" ]
+	if [ -n "$TEST_EXCLUDED_FOLDERS" ]; then
+		[ "$#" -eq 7 ]
+		[ "$7" = "--excluded-folders=$TEST_EXCLUDED_FOLDERS" ]
+	else
+		[ "$#" -eq 6 ]
+	fi
 	touch "$state/pull-only"
 	;;
 sync)
@@ -137,18 +143,19 @@ shift 3
 [ "$TEST_FAIL" != timeout ] || exit 124
 `)
 	for _, tc := range []struct {
-		name, path, password, failStep, wantCalls, wantOutput string
+		name, path, password, excludedFolders, failStep, wantCalls, wantOutput string
 	}{
-		{"default", "", "", "", "sync-setup\nsync-config\nsync\n", "generator ran"},
-		{"custom path and password", "nested/blog folder", "test-vault-password", "", "sync-setup\nsync-config\nsync\n", "generator ran"},
-		{"setup fails", "", "", "sync-setup", "sync-setup\n", "Obsidian error: sync-setup failed"},
-		{"pull-only config fails", "", "", "sync-config", "sync-setup\nsync-config\n", "Obsidian error: sync-config failed"},
-		{"sync fails", "", "", "sync", "sync-setup\nsync-config\nsync\n", "Obsidian error: sync failed"},
-		{"sync times out", "", "", "timeout", "sync-setup\nsync-config\nsync\n", "The download limit is 15 minutes"},
-		{"folder missing", "missing", "", "", "sync-setup\nsync-config\nsync\n", "Blog content folder not found"},
-		{"path traversal", "notes/../blog-content", "", "", "", "relative folder within the vault"},
-		{"absolute path", "/blog-content", "", "", "", "relative folder within the vault"},
-		{"vault root", ".", "", "", "", "relative folder within the vault"},
+		{"default", "", "", "", "", "sync-setup\nsync-config\nsync\n", "generator ran"},
+		{"custom path and password", "nested/blog folder", "test-vault-password", "", "", "sync-setup\nsync-config\nsync\n", "generator ran"},
+		{"excluded folders", "", "", "Private Notes,Archive/Old Posts", "", "sync-setup\nsync-config\nsync\n", "generator ran"},
+		{"setup fails", "", "", "", "sync-setup", "sync-setup\n", "Obsidian error: sync-setup failed"},
+		{"pull-only config fails", "", "", "", "sync-config", "sync-setup\nsync-config\n", "Obsidian error: sync-config failed"},
+		{"sync fails", "", "", "", "sync", "sync-setup\nsync-config\nsync\n", "Obsidian error: sync failed"},
+		{"sync times out", "", "", "", "timeout", "sync-setup\nsync-config\nsync\n", "The download limit is 15 minutes"},
+		{"folder missing", "missing", "", "", "", "sync-setup\nsync-config\nsync\n", "Blog content folder not found"},
+		{"path traversal", "notes/../blog-content", "", "", "", "", "relative folder within the vault"},
+		{"absolute path", "/blog-content", "", "", "", "", "relative folder within the vault"},
+		{"vault root", ".", "", "", "", "", "relative folder within the vault"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
@@ -170,7 +177,9 @@ shift 3
 			t.Setenv("OBSIDIAN_AUTH_TOKEN", "test-auth-token")
 			t.Setenv("OBSIDIAN_VAULT", "Test Vault")
 			t.Setenv("OBSIDIAN_CONTENT_DIR", tc.path)
+			t.Setenv("OBSIDIAN_EXCLUDED_FOLDERS", tc.excludedFolders)
 			t.Setenv("OBSIDIAN_VAULT_PASSWORD", tc.password)
+			t.Setenv("TEST_EXCLUDED_FOLDERS", tc.excludedFolders)
 			t.Setenv("TEST_FOLDER", folder)
 			t.Setenv("TEST_PASSWORD_ARG", passwordArg)
 			t.Setenv("TEST_CALLS", calls)

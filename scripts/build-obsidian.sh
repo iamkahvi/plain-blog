@@ -36,8 +36,11 @@ if [ -n "${OBSIDIAN_VAULT_PASSWORD:-}" ]; then
 fi
 unset OBSIDIAN_VAULT_PASSWORD
 "$cli" "$@"
-set --
-"$cli" sync-config --path "$vault" --mode pull-only --json
+set -- sync-config --path "$vault" --mode pull-only --json
+if [ -n "${OBSIDIAN_EXCLUDED_FOLDERS:-}" ]; then
+	set -- "$@" "--excluded-folders=$OBSIDIAN_EXCLUDED_FOLDERS"
+fi
+"$cli" "$@"
 printf '%s\n' 'Obsidian Sync download started.'
 # Headless Sync can retry connection failures until it receives a stop signal.
 timeout -k 5s 15m "$cli" sync --path "$vault" || fail 'Could not download the Obsidian vault. The download limit is 15 minutes.'

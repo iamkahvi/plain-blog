@@ -1,6 +1,6 @@
 # Production setup
 
-Cloudflare builds `plain-blog` from `main` and deploys the output with `wrangler.jsonc`. Each build uses [Obsidian Headless](https://obsidian.md/help/sync/headless) to download the `notes` vault in pull-only mode. The generator uses only `blog-content/` by default.
+Cloudflare builds `plain-blog` from `main` and deploys the output with `wrangler.jsonc`. Each build uses [Obsidian Headless](https://obsidian.md/help/sync/headless) to sync the `notes` vault in pull-only mode. The generator uses only `blog-content/` by default.
 
 ## Cloudflare setup
 
@@ -31,12 +31,15 @@ Use Node.js 22.12 or later locally and in Cloudflare Workers Builds. The `notes`
    | `OBSIDIAN_VAULT` | Variable | `notes` |
    | `OBSIDIAN_AUTH_TOKEN` | Secret | The contents of the Headless `auth_token` file |
    | `OBSIDIAN_VAULT_PASSWORD` | Secret | The vault encryption password, not the Obsidian account password |
+   | `OBSIDIAN_EXCLUDED_FOLDERS` | Variable (optional) | Vault-relative folders to skip, separated by commas |
 
 7. After `scripts/build-obsidian.sh` is on `main`, start a production build.
 8. Check the build log for `Obsidian Sync download complete.`
 9. Confirm that Cloudflare deployed the site.
 
 Leave `OBSIDIAN_CONTENT_DIR` unset to use `blog-content/`. To use a different folder, set the variable to its path relative to the vault root. If more than one vault has the name `notes`, run `npx ob sync-list-remote`. Use the vault ID instead of the name.
+
+Set `OBSIDIAN_EXCLUDED_FOLDERS` to skip folders before download. Do not list the blog folder. Add new non-blog folders to the list as necessary. The folder filter does not skip files at the vault root.
 
 The token gives access to the Obsidian account, not only the blog folder. Do not add these secrets to Worker runtime variables, preview builds, or the repository.
 
