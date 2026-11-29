@@ -2,6 +2,12 @@
 
 Cloudflare builds `plain-blog` from `main` and deploys the output with `wrangler.jsonc`. Each build uses [Obsidian Headless](https://obsidian.md/help/sync/headless) to sync the `notes` vault in pull-only mode. The generator uses only `blog-content/` by default.
 
+## Custom domains
+
+`plain-blog` serves `kahvipatel.com`. The Cloudflare rule `Redirect Plain Blog to kahvipatel.com` sends `plain.kahvipatel.com` to the main domain with a `301` response. It preserves the path and query string. Keep both custom domains in `wrangler.jsonc` so the old host can still receive requests.
+
+`kahvi-patel-blog` serves `astro.kahvipatel.com` and `iamkahvi.com`.
+
 ## Cloudflare setup
 
 Use Node.js 22.12 or later locally and in Cloudflare Workers Builds. The `notes` vault uses end-to-end encryption. The build needs an Obsidian account token and the vault encryption password.
