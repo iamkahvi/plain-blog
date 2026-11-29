@@ -90,6 +90,9 @@ h1, h2, h3 { line-height: 1.2; }
 .article-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; margin: 1.34rem 0; }
 .article-header h1 { flex: 1 1 15rem; min-width: 0; margin: 0; font-size: 1.5rem; }
 .article-header time { margin-left: auto; }
+.post-nav { margin-block-start: 2rem; padding-block-start: 1rem; }
+.post-nav a { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.post-nav a[rel~="next"] { text-align: end; }
 a { color: var(--c-link); }
 ::selection { color: var(--c-text); background: var(--c-main-selection); }
 img, video, iframe { max-width: 100%; }

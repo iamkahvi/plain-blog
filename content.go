@@ -25,6 +25,15 @@ type article struct {
 	Body                                            template.HTML
 }
 
+type articleLink struct {
+	*article
+	Rel string
+}
+
+func (a *article) Link(rel string) articleLink {
+	return articleLink{article: a, Rel: rel}
+}
+
 type yearGroup struct {
 	Year     string
 	Articles []article
@@ -47,6 +56,7 @@ type page struct {
 	Description, Canonical             string
 	Nav                                []navLink
 	Article                            article
+	Previous, Next                     *article
 	Years                              []yearGroup
 	BookYears                          []bookYear
 }

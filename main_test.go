@@ -413,6 +413,128 @@ func TestPagePermalinksAndNavigation(t *testing.T) {
 	}
 }
 
+func TestPostPermalinks(t *testing.T) {
+	for _, base := range []string{"/writing/", "/essays/"} {
+		t.Run(base, func(t *testing.T) {
+			root := fixture(t)
+			put(t, root, "content/writing/writing.md", "---\ntitle: Writing\npermalink: "+base+"\n---\nIntroduction.\n")
+			put(t, root, "content/writing/posts/downloading my newsletter.md", "---\ntitle: Downloading my newsletter\ndate: 2026-04-17\npermalink: /downloading-my-newsletter/\n---\nPost body.\n")
+			put(t, root, "content/writing/newsletter/latest.md", "---\ntitle: Latest\ndate: 2026-04-16\npermalink: /issue/latest/\n---\nNewsletter body.\n")
+			files, err := build(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			post, issue := base+"downloading-my-newsletter/", base+"issue/latest/"
+			for _, url := range []string{base + "downloading my newsletter/", base + "latest/", "/downloading-my-newsletter/", "/issue/latest/"} {
+				if _, ok := files[url]; ok {
+					t.Errorf("unexpected output at %s", url)
+				}
+			}
+			for _, check := range []struct{ page, want string }{
+				{post, "Post body."},
+				{issue, "Newsletter body."},
+				{"/", `href="` + post + `"`},
+				{base, `href="` + issue + `"`},
+				{post, `href="` + issue + `" rel="prev"`},
+				{issue, `href="` + post + `" rel="next"`},
+				{post, `<link rel="canonical" href="https://test.example.org` + post + `">`},
+				{"/sitemap.xml", `<loc>https://test.example.org` + post + `</loc>`},
+			} {
+				if !strings.Contains(string(files[check.page]), check.want) {
+					t.Errorf("%s lacks %q", check.page, check.want)
+				}
+			}
+		})
+	}
+}
+
+func TestPostPermalinkErrors(t *testing.T) {
+	for _, tt := range []struct{ permalink, want string }{
+		{"/", "invalid permalink"},
+		{"//", "invalid permalink"},
+		{"relative/", "invalid permalink"},
+		{"/no-slash", "invalid permalink"},
+		{"/../escape/", "invalid permalink"},
+		{"/first/", "output conflict"},
+	} {
+		t.Run(tt.permalink, func(t *testing.T) {
+			root := fixture(t)
+			put(t, root, "content/writing/posts/other.md", "---\ntitle: Other\ndate: 2026-01-01\npermalink: "+tt.permalink+"\n---\nPost body.\n")
+			if _, err := build(root); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("permalink %q: got error %v, want %q", tt.permalink, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPostNavigation(t *testing.T) {
+	const marker = `<nav class="post-nav" aria-label="Post navigation">`
+	t.Run("adjacent posts", func(t *testing.T) {
+		root := fixture(t)
+		put(t, root, "content/writing/writing.md", "---\ntitle: Essays\npermalink: /essays/\n---\nIntroduction.\n")
+		put(t, root, "content/writing/posts/alpha.md", "---\ntitle: Alpha\ndate: 2026-04-16\n---\nBody\n")
+		files, err := build(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct {
+			url   string
+			links []string
+		}{
+			{"/essays/alpha/", []string{`<a href="/essays/latest/" rel="prev"><span aria-hidden="true">←&nbsp;</span>Latest</a>`}},
+			{"/essays/latest/", []string{
+				markedLink(`<a href="https://example.com/p/february?one=1&amp;two=2" target="_blank" rel="prev noopener noreferrer" data-newsletter-substack=""><span aria-hidden="true">←&nbsp;</span>February 2026</a>`, true),
+				`<a href="/essays/february/" rel="prev" data-newsletter-local hidden><span aria-hidden="true">←&nbsp;</span>February 2026</a>`,
+				`<a href="/essays/alpha/" rel="next">Alpha<span aria-hidden="true">&nbsp;→</span></a>`,
+			}},
+			{"/essays/february/", []string{
+				`<a href="/essays/first/" rel="prev"><span aria-hidden="true">←&nbsp;</span>First &amp; best</a>`,
+				`<a href="/essays/latest/" rel="next">Latest<span aria-hidden="true">&nbsp;→</span></a>`,
+			}},
+			{"/essays/first/", []string{
+				markedLink(`<a href="https://example.com/p/february?one=1&amp;two=2" target="_blank" rel="next noopener noreferrer" data-newsletter-substack="">February 2026<span aria-hidden="true">&nbsp;→</span></a>`, true),
+				`<a href="/essays/february/" rel="next" data-newsletter-local hidden>February 2026<span aria-hidden="true">&nbsp;→</span></a>`,
+			}},
+		} {
+			before, rest, ok := strings.Cut(string(files[tt.url]), marker)
+			nav, _, closed := strings.Cut(rest, "</nav>")
+			if !ok || !closed || !strings.Contains(before, "</article>") {
+				t.Errorf("%s lacks navigation after the post", tt.url)
+				continue
+			}
+			if strings.Count(nav, "<a ") != len(tt.links) {
+				t.Errorf("%s has an incorrect number of navigation links: %s", tt.url, nav)
+			}
+			for _, link := range tt.links {
+				if !strings.Contains(nav, link) {
+					t.Errorf("%s navigation lacks %s", tt.url, link)
+				}
+			}
+		}
+		for _, url := range []string{"/", "/essays/", "/projects/", "/book-shelf/"} {
+			if strings.Contains(string(files[url]), marker) {
+				t.Errorf("%s has post navigation", url)
+			}
+		}
+	})
+
+	t.Run("single post", func(t *testing.T) {
+		root := fixture(t)
+		for _, name := range []string{"latest.md", "february.md"} {
+			if err := os.Remove(filepath.Join(root, "content/writing/newsletter", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files, err := build(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(files["/writing/first/"]), marker) {
+			t.Error("single post has navigation")
+		}
+	})
+}
+
 func TestInvalidPageMetadata(t *testing.T) {
 	for _, permalink := range []string{"", "relative/", "/no-slash", "/../escape/", "/a/../b/", "/%2e%2e/", "/query/?q=x", "/__reload/", "/writing/"} {
 		t.Run(permalink, func(t *testing.T) {

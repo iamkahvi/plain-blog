@@ -67,8 +67,7 @@ func buildWithContent(root, content string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if a.Permalink == "" || a.Permalink[0] != '/' || !strings.HasSuffix(a.Permalink, "/") ||
-			strings.ContainsAny(a.Permalink, "\\?#%\x00\r\n\t") || (a.Permalink != "/" && path.Clean(a.Permalink) != strings.TrimSuffix(a.Permalink, "/")) {
+		if !validPermalink(a.Permalink) {
 			return nil, fmt.Errorf("%s: invalid permalink %q", file, a.Permalink)
 		}
 		a.URL = a.Permalink
@@ -135,10 +134,13 @@ func buildWithContent(root, content string) (map[string][]byte, error) {
 			if a.Published != nil && !*a.Published {
 				continue
 			}
-			articles = append(articles, a)
-			if err := render(a.URL, page{Title: a.Title, Kind: "article", Article: a}); err != nil {
-				return nil, err
+			if a.Permalink != "" {
+				if a.Permalink == "/" || !validPermalink(a.Permalink) {
+					return nil, fmt.Errorf("%s: invalid permalink %q", file, a.Permalink)
+				}
+				a.URL = pages["writing"].URL + strings.TrimPrefix(a.Permalink, "/")
 			}
+			articles = append(articles, a)
 		}
 	}
 	sort.Slice(articles, func(i, j int) bool {
@@ -147,6 +149,18 @@ func buildWithContent(root, content string) (map[string][]byte, error) {
 		}
 		return articles[i].Date > articles[j].Date
 	})
+	for i, a := range articles {
+		p := page{Title: a.Title, Kind: "article", Article: a}
+		if i+1 < len(articles) {
+			p.Previous = &articles[i+1]
+		}
+		if i > 0 {
+			p.Next = &articles[i-1]
+		}
+		if err := render(a.URL, p); err != nil {
+			return nil, err
+		}
+	}
 	recent := articles
 	if len(recent) > 5 {
 		recent = recent[:5]
@@ -216,6 +230,12 @@ func buildWithContent(root, content string) (map[string][]byte, error) {
 		return nil, fmt.Errorf("missing public/style.css")
 	}
 	return files, nil
+}
+
+func validPermalink(route string) bool {
+	return strings.HasPrefix(route, "/") && !strings.HasPrefix(route, "//") && strings.HasSuffix(route, "/") &&
+		!strings.ContainsAny(route, "\\?#%\x00\r\n\t") &&
+		(route == "/" || path.Clean(route) == strings.TrimSuffix(route, "/"))
 }
 
 func outputName(url string) string {

@@ -52,6 +52,12 @@
         </header>{{end}}
         {{.Article.Body}}
       </article>
+      {{if or .Previous .Next}}
+        <nav class="post-nav" aria-label="Post navigation">
+          {{with .Previous}}{{template "article-link" (.Link "prev")}}{{end}}
+          {{with .Next}}{{template "article-link" (.Link "next")}}{{end}}
+        </nav>
+      {{end}}
     {{end}}
   </main>
   <script type="module" src="/mermaid.js"></script>
@@ -63,10 +69,19 @@
 {{range .Years}}
   {{if ne $.Kind "home"}}<h2>{{.Year}}</h2><ul class="articles">{{end}}
     {{range .Articles}}
-      <li>{{if .Substack}}<a href="{{.Substack}}" target="_blank" rel="noopener noreferrer" data-newsletter-substack>{{.Title}}</a><a href="{{.URL}}" data-newsletter-local hidden>{{.Title}}</a>{{else}}<a href="{{.URL}}">{{.Title}}</a>{{end}} - <time datetime="{{.Date}}">{{shortDate .Date}}</time></li>
+      <li>{{template "article-link" (.Link "")}} - <time datetime="{{.Date}}">{{shortDate .Date}}</time></li>
     {{end}}
   {{if ne $.Kind "home"}}</ul>{{end}}
 {{end}}
 {{if eq .Kind "home"}}</ul>{{end}}
 {{end}}
 {{end}}
+{{define "article-link" -}}
+  {{- if .Substack -}}
+    <a href="{{.Substack}}" target="_blank" rel="{{if .Rel}}{{.Rel}} {{end}}noopener noreferrer" data-newsletter-substack>{{template "article-link-title" .}}</a>
+  {{- end -}}
+  <a href="{{.URL}}"{{if .Rel}} rel="{{.Rel}}"{{end}}{{if .Substack}} data-newsletter-local hidden{{end}}>{{template "article-link-title" .}}</a>
+{{- end}}
+{{define "article-link-title" -}}
+  {{if eq .Rel "prev"}}<span aria-hidden="true">←&nbsp;</span>{{end}}{{.Title}}{{if eq .Rel "next"}}<span aria-hidden="true">&nbsp;→</span>{{end}}
+{{- end}}

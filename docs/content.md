@@ -10,7 +10,9 @@ The navigation lists `home`, `writing`, `book-shelf`, and `projects`, in that or
 
 ## Posts, newsletters, and books
 
-Put posts in `content/writing/posts/`. Put newsletters in `content/writing/newsletter/`. Add a `title` and a `date` in `YYYY-MM-DD` format to each file. The generator publishes entries by default. Set `published: false` to exclude an entry. The generator uses the `writing` page permalink and the file name for each entry. Use a different file name for each entry across the two directories.
+Put posts in `content/writing/posts/`. Put newsletters in `content/writing/newsletter/`. Add a `title` and a `date` in `YYYY-MM-DD` format to each file. The generator publishes entries by default. Set `published: false` to exclude an entry.
+
+By default, the generator appends the file name without `.md` to the `writing` page route. Set `permalink` to use a different path under that route. Start and end the value with `/`. For example, `permalink: /my-post/` gives `/writing/my-post/`. Use a different route for each entry across the two directories.
 
 Put books in `content/book-shelf/books/`. Add a `title`, an `author`, and a `date` in `YYYY-MM-DD` format to each file. The book shelf lists the most recent books first. For books with the same date, it sorts them by title. The page does not show dates before 2019.
 
@@ -26,7 +28,7 @@ Use `%% ... %%` for Obsidian comments. The generator removes comments from Markd
 
 ## Links and font options
 
-If an entry has a `substack` URL, its list link opens that URL in a new tab. Add `?local` to the page URL to use the local entry page instead. Internal links keep this parameter. Without JavaScript, the list link opens the Substack URL. If an entry has no `substack` URL, its list link always opens its local page.
+If an entry has a `substack` URL, list links and post navigation links open that URL in a new tab. Add `?local` to the page URL to use the local entry page instead. Internal links keep this parameter. Without JavaScript, these links open the Substack URL. If an entry has no `substack` URL, links to it always open its local page.
 
 By default, absolute HTTP and HTTPS links and protocol-relative links have an icon and open in a new tab. This includes links to the site's own domain. If a link specifies a target, the browser uses that target.
 
