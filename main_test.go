@@ -604,3 +604,29 @@ func TestBuildRequiresStylesheet(t *testing.T) {
 		t.Fatalf("missing stylesheet accepted: %v", err)
 	}
 }
+
+func TestPostInteractions(t *testing.T) {
+	root := fixture(t)
+	copyPublicAssets(t, root, "/interactions.js")
+	files, err := build(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files["/interactions.js"]) == 0 {
+		t.Fatal("missing /interactions.js")
+	}
+	for _, url := range []string{"/writing/first/", "/writing/latest/"} {
+		page := string(files[url])
+		if !strings.Contains(page, `id="post-interactions"`) ||
+			!strings.Contains(page, `data-post-path="`+url+`"`) ||
+			!strings.Contains(page, `<script type="module" src="/interactions.js"></script>`) {
+			t.Errorf("local post %s is missing post interactions markup", url)
+		}
+	}
+	for _, url := range []string{"/", "/writing/", "/book-shelf/", "/projects/", "/new-path/", "/writing/february/"} {
+		page := string(files[url])
+		if strings.Contains(page, `id="post-interactions"`) || strings.Contains(page, `/interactions.js`) {
+			t.Errorf("non-local or non-post page %s should not include post interactions", url)
+		}
+	}
+}

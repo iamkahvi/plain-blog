@@ -52,6 +52,9 @@
         </header>{{end}}
         {{.Article.Body}}
       </article>
+      {{if and (eq .Kind "article") (not .Article.Substack)}}
+        <section id="post-interactions" class="post-interactions" data-post-path="{{.Article.URL}}" aria-label="Likes and comments" hidden></section>
+      {{end}}
       {{if or .Previous .Next}}
         <nav class="post-nav" aria-label="Post navigation">
           {{with .Previous}}{{template "article-link" (.Link "prev")}}{{end}}
@@ -61,6 +64,7 @@
     {{end}}
   </main>
   <script type="module" src="/mermaid.js"></script>
+  {{if and (eq .Kind "article") (not .Article.Substack)}}<script type="module" src="/interactions.js"></script>{{end}}
 </body>
 </html>
 {{define "list"}}

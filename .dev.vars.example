@@ -1,0 +1,4 @@
+GOOGLE_CLIENT_ID=replace-with-google-oauth-client-id
+GOOGLE_CLIENT_SECRET=replace-with-google-oauth-client-secret
+SESSION_SECRET=replace-with-at-least-32-random-bytes
+ADMIN_EMAIL=you@example.com

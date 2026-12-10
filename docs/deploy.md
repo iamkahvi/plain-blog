@@ -83,3 +83,34 @@ If you do not have a hook, create one for `plain-blog` on `main` under **Setting
 1. Wait until Obsidian Sync shows that the vault is up to date.
 2. Run **Plain Blog Build: Start blog build** in the command palette.
 3. Check the Worker build history for the result.
+
+## Likes and comments
+
+Local posts use the Worker in `worker/index.js` and the D1 database `plain-blog-db` bound as `DB` in `wrangler.jsonc`. Static assets serve pages directly, and `/api/*` requests run on the Worker.
+
+### Google OAuth client
+
+1. Create a **Web application** client in Google Cloud under **Google Auth Platform → Clients**.
+2. Add these authorized redirect URIs:
+   - `https://kahvipatel.com/api/auth/callback`
+   - `http://127.0.0.1:8787/api/auth/callback`
+3. Use the `openid` and `email` scopes.
+
+### Worker runtime secrets
+
+Set these secrets on the `plain-blog` Worker in Cloudflare, and copy `.dev.vars.example` to `.dev.vars` for local `cf dev` work:
+
+| Name | Value |
+| --- | --- |
+| `GOOGLE_CLIENT_ID` | Google OAuth Web client ID |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth Web client secret |
+| `SESSION_SECRET` | Random secret with at least 32 bytes |
+| `ADMIN_EMAIL` | Admin Google email address (comma-separated for multiple admins) |
+
+Apply new D1 migrations before deploy:
+
+```sh
+cf d1 migrations apply bf705f7a-b38f-4b11-8ee4-77d1545c9abc
+```
+
+For staging (`plain-blog-staging` and `plain-blog-staging-db`), add `https://plain-blog-staging.iamkahvi.workers.dev/api/auth/callback` to Google Cloud redirect URIs and deploy with `npx wrangler deploy --config wrangler.jsonc --env staging`.

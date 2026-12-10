@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "plain-blog",
+  "main": "worker/index.js",
   "compatibility_date": "2026-11-04",
   "workers_dev": true,
   "preview_urls": false,
@@ -9,7 +10,32 @@
     { "pattern": "plain.kahvipatel.com", "custom_domain": true }
   ],
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "plain-blog-db",
+      "database_id": "bf705f7a-b38f-4b11-8ee4-77d1545c9abc",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "env": {
+    "staging": {
+      "name": "plain-blog-staging",
+      "workers_dev": true,
+      "routes": [],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "plain-blog-staging-db",
+          "database_id": "40bca35c-b1e0-413f-9350-84187548750d",
+          "migrations_dir": "migrations"
+        }
+      ]
+    }
   },
   "observability": {
     "logs": {

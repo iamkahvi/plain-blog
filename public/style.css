@@ -120,3 +120,58 @@ blockquote { margin-left: 1.5rem; padding-left: 1rem; border-left: 2px solid var
 time { color: var(--c-text); }
 .book { margin: 2rem 0; }
 .book-header h3 { display: inline; margin: 0; font-size: 1.1rem; }
+.post-interactions { margin-block-start: 2.5rem; padding-block-start: 1.25rem; border-top: 1px solid var(--c-third); }
+.interactions-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; }
+.like-button {
+  font: inherit;
+  color: var(--c-text);
+  background: transparent;
+  border: 1px solid var(--c-second);
+  border-radius: 3px;
+  padding: .2rem .65rem;
+  cursor: pointer;
+}
+.like-button[aria-pressed="true"] { background: var(--c-third); border-color: var(--c-main); }
+.like-button:disabled { opacity: .6; cursor: default; }
+.interactions-auth { font-size: .9rem; }
+.link-button {
+  font: inherit;
+  color: var(--c-link);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.link-button:disabled { opacity: .6; cursor: default; }
+.comments-heading { margin: 1.5rem 0 .75rem; font-size: 1.15rem; }
+.interactions-status { margin: .5rem 0; font-size: .9rem; }
+.comments-empty, .comment-signin-note { margin: .75rem 0; font-size: .95rem; }
+.comment-list { list-style: none; padding: 0; margin: .75rem 0 1.25rem; }
+.comment-item { padding: .75rem 0; border-top: 1px solid var(--c-third); }
+.comment-meta { font-size: .85rem; }
+.comment-author { font-weight: 600; }
+.comment-body { margin: .35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-form { display: flex; flex-direction: column; gap: .6rem; margin-top: 1rem; }
+.comment-form textarea {
+  font: inherit;
+  color: var(--c-text);
+  background: var(--c-background);
+  border: 1px solid var(--c-second);
+  border-radius: 3px;
+  padding: .5rem .65rem;
+  resize: vertical;
+  width: 100%;
+  box-sizing: border-box;
+}
+.comment-form-actions { display: flex; justify-content: flex-start; }
+.comment-form button[type="submit"] {
+  font: inherit;
+  color: var(--c-text);
+  background: var(--c-third);
+  border: 1px solid var(--c-second);
+  border-radius: 3px;
+  padding: .25rem .75rem;
+  cursor: pointer;
+}
+.comment-form button[type="submit"]:disabled { opacity: .6; cursor: default; }
