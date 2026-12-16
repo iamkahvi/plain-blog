@@ -7,6 +7,10 @@ if (blocks.length) {
       const source = code.parentElement;
       const diagram = document.createElement("div");
       diagram.className = "mermaid-diagram";
+      for (const attr of ["data-block-id", "data-block-kind", "data-block-index", "data-block-heading"]) {
+        const value = source.getAttribute(attr);
+        if (value !== null) diagram.setAttribute(attr, value);
+      }
       source.before(diagram);
       mount(diagram, code.textContent, {
         onRender() { source.hidden = true; },

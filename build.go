@@ -150,6 +150,13 @@ func buildWithContent(root, content string) (map[string][]byte, error) {
 		return articles[i].Date > articles[j].Date
 	})
 	for i, a := range articles {
+		if a.Substack == "" {
+			annotated, err := annotateBlocks(a.Body)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", a.URL, err)
+			}
+			a.Body = annotated
+		}
 		p := page{Title: a.Title, Kind: "article", Article: a}
 		if i+1 < len(articles) {
 			p.Previous = &articles[i+1]

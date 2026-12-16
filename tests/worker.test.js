@@ -5,7 +5,11 @@ import test from "node:test";
 import { deriveHandle, isAdminEmail, sanitizeReturnTo } from "../worker/auth.js";
 import { createWorker, isValidPostPath } from "../worker/index.js";
 
-const migrationSql = fs.readFileSync("migrations/0001_initial.sql", "utf8");
+const migrationFiles = fs
+  .readdirSync("migrations")
+  .filter((name) => name.endsWith(".sql"))
+  .sort();
+const migrationSql = migrationFiles.map((name) => fs.readFileSync(`migrations/${name}`, "utf8")).join("\n");
 
 function createTestD1() {
   const db = new DatabaseSync(":memory:");
@@ -284,7 +288,61 @@ test("likes, comments, privacy, CSRF checks, and admin delete work end-to-end", 
   );
   assert.equal(rapidRes.status, 429);
 
-  // Public response never leaks user email addresses.
+  // Admin posts a reply to the reader's comment.
+  const replyRes = await worker.fetch(
+    new Request("https://kahvipatel.com/api/posts/comments", {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: adminCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/writing/first/", parentId: comment.id, body: "Thanks for reading!" }),
+    }),
+    env,
+  );
+  assert.equal(replyRes.status, 201);
+  const { comment: reply } = await replyRes.json();
+  assert.equal(reply.parentId, comment.id);
+  assert.equal(reply.likeCount, 0);
+  assert.equal(reply.liked, false);
+
+  // Nested reply to a reply is rejected.
+  const nestedReplyRes = await worker.fetch(
+    new Request("https://kahvipatel.com/api/posts/comments", {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: adminCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/writing/first/", parentId: reply.id, body: "Too deep" }),
+    }),
+    env,
+  );
+  assert.equal(nestedReplyRes.status, 400);
+
+  // Reader toggles a comment like on and off, then likes again.
+  const cLike1 = await worker.fetch(
+    new Request(`https://kahvipatel.com/api/posts/comments/${reply.id}/like`, {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: readerCookie },
+    }),
+    env,
+  );
+  assert.equal(cLike1.status, 200);
+  assert.deepEqual(await cLike1.json(), { id: reply.id, liked: true, likeCount: 1 });
+
+  const cLike2 = await worker.fetch(
+    new Request(`https://kahvipatel.com/api/posts/comments/${reply.id}/like`, {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: readerCookie },
+    }),
+    env,
+  );
+  assert.deepEqual(await cLike2.json(), { id: reply.id, liked: false, likeCount: 0 });
+
+  await worker.fetch(
+    new Request(`https://kahvipatel.com/api/posts/comments/${reply.id}/like`, {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: readerCookie },
+    }),
+    env,
+  );
+
+  // Public response never leaks user email addresses and includes reply + comment like count.
   const publicRes = await worker.fetch(
     new Request("https://kahvipatel.com/api/posts/interactions?path=%2Fwriting%2Ffirst%2F"),
     env,
@@ -294,20 +352,57 @@ test("likes, comments, privacy, CSRF checks, and admin delete work end-to-end", 
   assert.ok(!publicText.includes("admin@example.com"));
   const publicData = JSON.parse(publicText);
   assert.equal(publicData.likeCount, 1);
-  assert.equal(publicData.comments.length, 1);
+  assert.equal(publicData.comments.length, 2);
   assert.equal(publicData.comments[0].author, "reader.one");
+  assert.equal(publicData.comments[1].parentId, comment.id);
+  assert.equal(publicData.comments[1].likeCount, 1);
+  assert.equal(publicData.comments[1].liked, false);
 
-  // Non-admin cannot delete a comment.
-  const readerDelete = await worker.fetch(
+  // Reader cannot delete someone else's comment (admin's reply), but can delete their own comment.
+  const otherReaderCookie = await signInAs(worker, env, { sub: "google-reader-2", email: "other@example.com" });
+  const otherDelete = await worker.fetch(
     new Request(`https://kahvipatel.com/api/posts/comments/${comment.id}`, {
       method: "DELETE",
-      headers: { Origin: "https://kahvipatel.com", Cookie: readerCookie },
+      headers: { Origin: "https://kahvipatel.com", Cookie: otherReaderCookie },
     }),
     env,
   );
-  assert.equal(readerDelete.status, 403);
+  assert.equal(otherDelete.status, 403);
 
-  // Admin deletes the comment.
+  // Reader sees canDelete=true on their own comment and false on admin's reply.
+  const readerViewRes = await worker.fetch(
+    new Request("https://kahvipatel.com/api/posts/interactions?path=%2Fwriting%2Ffirst%2F", {
+      headers: { Cookie: readerCookie },
+    }),
+    env,
+  );
+  const readerView = await readerViewRes.json();
+  assert.equal(readerView.comments[0].canDelete, true);
+  assert.equal(readerView.comments[1].canDelete, false);
+
+  // Other reader posts a comment and deletes their own comment.
+  const ownCommentRes = await worker.fetch(
+    new Request("https://kahvipatel.com/api/posts/comments", {
+      method: "POST",
+      headers: { Origin: "https://kahvipatel.com", Cookie: otherReaderCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/writing/first/", body: "Self-deleted comment" }),
+    }),
+    env,
+  );
+  assert.equal(ownCommentRes.status, 201);
+  const { comment: ownComment } = await ownCommentRes.json();
+  assert.equal(ownComment.canDelete, true);
+
+  const ownDelete = await worker.fetch(
+    new Request(`https://kahvipatel.com/api/posts/comments/${ownComment.id}`, {
+      method: "DELETE",
+      headers: { Origin: "https://kahvipatel.com", Cookie: otherReaderCookie },
+    }),
+    env,
+  );
+  assert.equal(ownDelete.status, 200);
+
+  // Admin deletes the parent comment, soft-deleting parent and child reply.
   const adminDelete = await worker.fetch(
     new Request(`https://kahvipatel.com/api/posts/comments/${comment.id}`, {
       method: "DELETE",
@@ -317,7 +412,7 @@ test("likes, comments, privacy, CSRF checks, and admin delete work end-to-end", 
   );
   assert.equal(adminDelete.status, 200);
 
-  // Deleted comment is hidden from API but soft-deleted in DB.
+  // Deleted parent and reply are hidden from API and soft-deleted in DB.
   const afterDeleteRes = await worker.fetch(
     new Request("https://kahvipatel.com/api/posts/interactions?path=%2Fwriting%2Ffirst%2F", {
       headers: { Cookie: adminCookie },
@@ -328,8 +423,10 @@ test("likes, comments, privacy, CSRF checks, and admin delete work end-to-end", 
   assert.equal(afterDelete.user.isAdmin, true);
   assert.equal(afterDelete.comments.length, 0);
 
-  const row = db.prepare("SELECT deleted_at FROM comments WHERE id = ?").get(comment.id);
-  assert.ok(row.deleted_at);
+  const parentRow = db.prepare("SELECT deleted_at FROM comments WHERE id = ?").get(comment.id);
+  const replyRow = db.prepare("SELECT deleted_at FROM comments WHERE id = ?").get(reply.id);
+  assert.ok(parentRow.deleted_at);
+  assert.ok(replyRow.deleted_at);
 
   // Logout clears session cookie.
   const logoutRes = await worker.fetch(

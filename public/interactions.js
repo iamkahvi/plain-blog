@@ -1,18 +1,50 @@
 const MONTHS = [
-  "january", "february", "march", "april", "may", "june",
-  "july", "august", "september", "october", "november", "december",
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
-export function formatCommentDate(iso) {
+export function formatCommentDate(iso, now = new Date()) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
+  const base = `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
+  return date.getUTCFullYear() === now.getUTCFullYear()
+    ? base
+    : `${base}, ${date.getUTCFullYear()}`;
 }
 
-export function likeLabel(count, liked) {
-  const icon = liked ? "♥" : "♡";
-  const noun = count === 1 ? "like" : "likes";
-  return `${icon} ${count} ${noun}`;
+export function likeLabel(count) {
+  return `${count} ${count === 1 ? "like" : "likes"}`;
+}
+
+export function commentCountLabel(count) {
+  return `${count} ${count === 1 ? "comment" : "comments"}`;
+}
+
+export function replyCountLabel(count) {
+  return `${count} ${count === 1 ? "reply" : "replies"}`;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function commentIcon(document) {
+  const create = (tag, attrs) => {
+    const node = document.createElementNS ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      node.setAttribute(key, value);
+    }
+    return node;
+  };
+  const svg = create("svg", {
+    class: "comment-icon",
+    viewBox: "0 0 24 24",
+    "aria-hidden": "true",
+  });
+  svg.appendChild(
+    create("path", {
+      d: "M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z",
+    }),
+  );
+  return svg;
 }
 
 function loginHref(location) {
@@ -39,6 +71,19 @@ function el(document, tag, props = {}, children = []) {
     node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
   }
   return node;
+}
+
+function normalizeComment(comment) {
+  return {
+    id: comment.id,
+    parentId: comment.parentId ?? null,
+    author: comment.author,
+    body: comment.body,
+    createdAt: comment.createdAt,
+    likeCount: Number(comment.likeCount || 0),
+    liked: Boolean(comment.liked),
+    canDelete: Boolean(comment.canDelete),
+  };
 }
 
 export async function initInteractions({
@@ -68,11 +113,15 @@ export async function initInteractions({
     likeCount: Number(initial.likeCount || 0),
     liked: Boolean(initial.liked),
     user: initial.user || null,
-    comments: Array.isArray(initial.comments) ? initial.comments : [],
+    comments: Array.isArray(initial.comments) ? initial.comments.map(normalizeComment) : [],
     status: "",
     draft: "",
+    replyToId: null,
+    replyDraft: "",
     pendingLike: false,
     pendingComment: false,
+    pendingReply: false,
+    pendingCommentLikeId: null,
     confirmDeleteId: null,
     pendingDeleteId: null,
   };
@@ -111,6 +160,41 @@ export async function initInteractions({
     }
   }
 
+  async function onToggleCommentLike(commentId) {
+    if (!state.user) {
+      window.location.assign(loginHref(window.location));
+      return;
+    }
+    if (state.pendingCommentLikeId) return;
+    state.pendingCommentLikeId = commentId;
+    state.status = "";
+    render();
+    try {
+      const response = await fetch(`/api/posts/comments/${encodeURIComponent(commentId)}/like`, {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        state.user = null;
+        state.status = "Sign in with Google to like a comment.";
+      } else if (!response.ok) {
+        state.status = data.error || "Could not update comment like.";
+      } else {
+        state.comments = state.comments.map((item) =>
+          item.id === commentId
+            ? { ...item, liked: Boolean(data.liked), likeCount: Number(data.likeCount || 0) }
+            : item,
+        );
+      }
+    } catch {
+      state.status = "Could not update comment like.";
+    } finally {
+      state.pendingCommentLikeId = null;
+      render();
+    }
+  }
+
   async function onLogout() {
     state.status = "";
     try {
@@ -125,7 +209,10 @@ export async function initInteractions({
     }
     state.user = null;
     state.liked = false;
+    state.replyToId = null;
+    state.replyDraft = "";
     state.confirmDeleteId = null;
+    state.comments = state.comments.map((item) => ({ ...item, liked: false, canDelete: false }));
     render();
   }
 
@@ -155,7 +242,7 @@ export async function initInteractions({
       } else if (!response.ok) {
         state.status = data.error || "Could not post comment.";
       } else if (data.comment) {
-        state.comments = [...state.comments, data.comment];
+        state.comments = [...state.comments, normalizeComment(data.comment)];
         state.draft = "";
       }
     } catch {
@@ -166,8 +253,46 @@ export async function initInteractions({
     }
   }
 
+  async function onSubmitReply(event, parentId) {
+    event.preventDefault();
+    if (!state.user || state.pendingReply) return;
+    const body = state.replyDraft.trim();
+    if (!body) {
+      state.status = "Comment must be 1 to 2000 characters.";
+      render();
+      return;
+    }
+    state.pendingReply = true;
+    state.status = "";
+    render();
+    try {
+      const response = await fetch("/api/posts/comments", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: postPath, parentId, body }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        state.user = null;
+        state.status = "Sign in with Google to post a reply.";
+      } else if (!response.ok) {
+        state.status = data.error || "Could not post reply.";
+      } else if (data.comment) {
+        state.comments = [...state.comments, normalizeComment(data.comment)];
+        state.replyToId = null;
+        state.replyDraft = "";
+      }
+    } catch {
+      state.status = "Could not post reply.";
+    } finally {
+      state.pendingReply = false;
+      render();
+    }
+  }
+
   async function onDeleteComment(commentId) {
-    if (!state.user?.isAdmin || state.pendingDeleteId) return;
+    if (!state.user || state.pendingDeleteId) return;
     state.pendingDeleteId = commentId;
     state.status = "";
     render();
@@ -180,7 +305,11 @@ export async function initInteractions({
       if (!response.ok) {
         state.status = data.error || "Could not delete comment.";
       } else {
-        state.comments = state.comments.filter((item) => item.id !== commentId);
+        state.comments = state.comments.filter((item) => item.id !== commentId && item.parentId !== commentId);
+        if (state.replyToId === commentId) {
+          state.replyToId = null;
+          state.replyDraft = "";
+        }
         state.confirmDeleteId = null;
       }
     } catch {
@@ -191,22 +320,229 @@ export async function initInteractions({
     }
   }
 
+  function renderCommentCard(comment, { allowReply, replyCount = 0 }) {
+    const byline = el(document, "span", { className: "comment-byline" }, [
+      el(document, "span", { className: "comment-author", textContent: comment.author }),
+      " · ",
+      el(document, "time", {
+        datetime: comment.createdAt,
+        textContent: formatCommentDate(comment.createdAt),
+      }),
+    ]);
+    const metaChildren = [byline];
+
+    if (comment.canDelete) {
+      const adminActions =
+        state.confirmDeleteId === comment.id
+          ? [
+              el(document, "button", {
+                type: "button",
+                className: "link-button comment-delete",
+                disabled: state.pendingDeleteId === comment.id ? "" : undefined,
+                textContent: "confirm delete",
+                onClick: () => onDeleteComment(comment.id),
+              }),
+              " · ",
+              el(document, "button", {
+                type: "button",
+                className: "link-button",
+                textContent: "cancel",
+                onClick: () => {
+                  state.confirmDeleteId = null;
+                  render();
+                },
+              }),
+            ]
+          : [
+              el(document, "button", {
+                type: "button",
+                className: "link-button comment-delete",
+                textContent: "delete",
+                onClick: () => {
+                  state.confirmDeleteId = comment.id;
+                  render();
+                },
+              }),
+            ];
+      metaChildren.push(el(document, "span", { className: "comment-actions" }, adminActions));
+    }
+
+    const footerActions = [
+      el(
+        document,
+        "button",
+        {
+          type: "button",
+          className: "interaction-pill interaction-pill-sm like-button comment-like-button",
+          "aria-pressed": comment.liked ? "true" : "false",
+          "aria-label": `${likeLabel(comment.likeCount)}, ${comment.liked ? "remove comment like" : "like this comment"}`,
+          disabled: state.pendingCommentLikeId === comment.id ? "" : undefined,
+          onClick: () => onToggleCommentLike(comment.id),
+        },
+        [
+          el(document, "span", {
+            className: "like-icon",
+            "aria-hidden": "true",
+            textContent: comment.liked ? "♥" : "♡",
+          }),
+          el(document, "span", {
+            className: "interaction-count",
+            textContent: String(comment.likeCount),
+          }),
+        ],
+      ),
+    ];
+
+    if (allowReply) {
+      const replying = state.replyToId === comment.id;
+      footerActions.push(
+        el(
+          document,
+          "button",
+          {
+            type: "button",
+            className: "interaction-pill interaction-pill-sm comment-reply-button",
+            "aria-expanded": replying ? "true" : "false",
+            "aria-label": replying
+              ? `${replyCountLabel(replyCount)}, cancel reply to ${comment.author}`
+              : `${replyCountLabel(replyCount)}, reply to ${comment.author}`,
+            onClick: () => {
+              if (!state.user) {
+                window.location.assign(loginHref(window.location));
+                return;
+              }
+              if (state.replyToId === comment.id) {
+                state.replyToId = null;
+                state.replyDraft = "";
+              } else {
+                state.replyToId = comment.id;
+                state.replyDraft = "";
+              }
+              state.status = "";
+              render();
+            },
+          },
+          [
+            commentIcon(document),
+            el(document, "span", {
+              className: "interaction-count",
+              textContent: String(replyCount),
+            }),
+          ],
+        ),
+      );
+    }
+
+    const cardChildren = [
+      el(document, "header", { className: "comment-meta" }, metaChildren),
+      el(document, "p", { className: "comment-body", textContent: comment.body }),
+      el(document, "div", { className: "comment-item-actions" }, footerActions),
+    ];
+
+    if (allowReply && state.user && state.replyToId === comment.id) {
+      const replyInput = el(document, "textarea", {
+        id: `reply-body-${comment.id}`,
+        name: "body",
+        rows: "2",
+        maxlength: "2000",
+        required: "",
+        placeholder: `reply to ${comment.author}`,
+        onInput: (event) => {
+          state.replyDraft = event.target.value;
+        },
+      });
+      replyInput.value = state.replyDraft;
+
+      cardChildren.push(
+        el(
+          document,
+          "form",
+          {
+            className: "comment-form reply-form",
+            onSubmit: (event) => onSubmitReply(event, comment.id),
+          },
+          [
+            el(document, "label", {
+              for: `reply-body-${comment.id}`,
+              className: "visually-hidden",
+              textContent: `reply to ${comment.author}`,
+            }),
+            replyInput,
+            el(document, "div", { className: "comment-form-actions" }, [
+              el(document, "button", {
+                type: "submit",
+                disabled: state.pendingReply ? "" : undefined,
+                textContent: "post reply",
+              }),
+              el(document, "button", {
+                type: "button",
+                className: "link-button",
+                textContent: "cancel",
+                onClick: () => {
+                  state.replyToId = null;
+                  state.replyDraft = "";
+                  render();
+                },
+              }),
+            ]),
+          ],
+        ),
+      );
+    }
+
+    return el(document, "div", { className: "comment-card" }, cardChildren);
+  }
+
   function render() {
     while (root.firstChild) {
       root.removeChild(root.firstChild);
     }
 
-    const likeButton = el(document, "button", {
-      type: "button",
-      className: "like-button",
-      "aria-pressed": state.liked ? "true" : "false",
-      disabled: state.pendingLike ? "" : undefined,
-      textContent: likeLabel(state.likeCount, state.liked),
-      onClick: onToggleLike,
-    });
+    const likeButton = el(
+      document,
+      "button",
+      {
+        type: "button",
+        className: "interaction-pill like-button",
+        "aria-pressed": state.liked ? "true" : "false",
+        "aria-label": `${likeLabel(state.likeCount)}, ${state.liked ? "remove like" : "like this post"}`,
+        disabled: state.pendingLike ? "" : undefined,
+        onClick: onToggleLike,
+      },
+      [
+        el(document, "span", {
+          className: "like-icon",
+          "aria-hidden": "true",
+          textContent: state.liked ? "♥" : "♡",
+        }),
+        el(document, "span", {
+          className: "interaction-count",
+          textContent: String(state.likeCount),
+        }),
+      ],
+    );
 
-    const authControls = state.user
-      ? el(document, "span", { className: "interactions-auth" }, [
+    const commentPill = el(
+      document,
+      "a",
+      {
+        href: "#comments",
+        className: "interaction-pill comment-count-pill",
+        "aria-label": commentCountLabel(state.comments.length),
+      },
+      [
+        commentIcon(document),
+        el(document, "span", {
+          className: "interaction-count",
+          textContent: String(state.comments.length),
+        }),
+      ],
+    );
+
+    const barChildren = [el(document, "div", { className: "interactions-counts" }, [likeButton, commentPill])];
+    if (state.user) {
+      barChildren.push(
+        el(document, "span", { className: "interactions-auth" }, [
           `signed in as ${state.user.handle} · `,
           el(document, "button", {
             type: "button",
@@ -214,18 +550,14 @@ export async function initInteractions({
             textContent: "sign out",
             onClick: onLogout,
           }),
-        ])
-      : el(document, "span", { className: "interactions-auth" }, [
-          el(document, "a", {
-            href: loginHref(window.location),
-            textContent: "sign in with google",
-          }),
-        ]);
+        ]),
+      );
+    }
 
-    root.appendChild(el(document, "div", { className: "interactions-bar" }, [likeButton, authControls]));
+    root.appendChild(el(document, "div", { className: "interactions-bar" }, barChildren));
 
     const headingText = state.comments.length > 0 ? `comments (${state.comments.length})` : "comments";
-    root.appendChild(el(document, "h2", { className: "comments-heading", textContent: headingText }));
+    root.appendChild(el(document, "h2", { id: "comments", className: "comments-heading", textContent: headingText }));
 
     if (state.status) {
       root.appendChild(
@@ -238,65 +570,42 @@ export async function initInteractions({
       );
     }
 
-    if (state.comments.length === 0) {
+    const topLevel = state.comments.filter((item) => !item.parentId);
+    const repliesByParent = new Map();
+    for (const item of state.comments) {
+      if (!item.parentId) continue;
+      if (!repliesByParent.has(item.parentId)) repliesByParent.set(item.parentId, []);
+      repliesByParent.get(item.parentId).push(item);
+    }
+
+    if (topLevel.length === 0) {
       root.appendChild(el(document, "p", { className: "comments-empty", textContent: "no comments yet." }));
     } else {
       const list = el(
         document,
         "ol",
         { className: "comment-list" },
-        state.comments.map((comment) => {
-          const metaChildren = [
-            el(document, "span", { className: "comment-author", textContent: comment.author }),
-            " · ",
-            el(document, "time", {
-              datetime: comment.createdAt,
-              textContent: formatCommentDate(comment.createdAt),
-            }),
-          ];
-
-          if (state.user?.isAdmin) {
-            if (state.confirmDeleteId === comment.id) {
-              metaChildren.push(
-                " · ",
-                el(document, "button", {
-                  type: "button",
-                  className: "link-button comment-delete",
-                  disabled: state.pendingDeleteId === comment.id ? "" : undefined,
-                  textContent: "confirm delete",
-                  onClick: () => onDeleteComment(comment.id),
-                }),
-                " · ",
-                el(document, "button", {
-                  type: "button",
-                  className: "link-button",
-                  textContent: "cancel",
-                  onClick: () => {
-                    state.confirmDeleteId = null;
-                    render();
-                  },
-                }),
-              );
-            } else {
-              metaChildren.push(
-                " · ",
-                el(document, "button", {
-                  type: "button",
-                  className: "link-button comment-delete",
-                  textContent: "delete",
-                  onClick: () => {
-                    state.confirmDeleteId = comment.id;
-                    render();
-                  },
-                }),
-              );
-            }
+        topLevel.map((comment) => {
+          const replies = repliesByParent.get(comment.id) || [];
+          const threadChildren = [renderCommentCard(comment, { allowReply: true, replyCount: replies.length })];
+          if (replies.length > 0) {
+            threadChildren.push(
+              el(
+                document,
+                "ol",
+                { className: "comment-replies" },
+                replies.map((reply) =>
+                  el(
+                    document,
+                    "li",
+                    { className: "comment-reply-item", "data-comment-id": reply.id },
+                    [renderCommentCard(reply, { allowReply: false })],
+                  ),
+                ),
+              ),
+            );
           }
-
-          return el(document, "li", { className: "comment-item", "data-comment-id": comment.id }, [
-            el(document, "header", { className: "comment-meta" }, metaChildren),
-            el(document, "p", { className: "comment-body", textContent: comment.body }),
-          ]);
+          return el(document, "li", { className: "comment-item", "data-comment-id": comment.id }, threadChildren);
         }),
       );
       root.appendChild(list);
@@ -337,9 +646,9 @@ export async function initInteractions({
         el(document, "p", { className: "comment-signin-note" }, [
           el(document, "a", {
             href: loginHref(window.location),
-            textContent: "sign in with google",
+            textContent: "sign in",
           }),
-          " to like or comment.",
+          " to like and comment",
         ]),
       );
     }

@@ -116,10 +116,12 @@ func TestBuild(t *testing.T) {
 	if !strings.Contains(post, "<title>First &amp; best | Test Blog</title>") ||
 		!strings.Contains(post, "<h1>First &amp; best</h1>") ||
 		!strings.Contains(post, `<a href="#ui-design">Section</a>`) ||
-		!strings.Contains(post, `<h2 id="ui-design">UI Design</h2>`) {
+		!strings.Contains(post, `<h2 id="ui-design" data-block-id=`) ||
+		!strings.Contains(post, `data-block-kind="heading" data-block-index="1">UI Design</h2>`) {
 		t.Error("content case or heading links were not preserved")
 	}
-	if !strings.Contains(post, "<header class=\"article-header\">\n        <h1>First &amp; best</h1>\n        <time datetime=\"2020-01-01\">january 1, 2020</time>\n        </header>\n        <p><a href=\"#ui-design\">Section</a></p>") {
+	if !strings.Contains(post, "<header class=\"article-header\">\n        <h1>First &amp; best</h1>\n        <time datetime=\"2020-01-01\">january 1, 2020</time>\n        </header>\n        <p data-block-id=") ||
+		!strings.Contains(post, `data-block-kind="paragraph" data-block-index="0"><a href="#ui-design">Section</a></p>`) {
 		t.Error("article header is incorrect")
 	}
 	if !strings.Contains(post, `<a href="/">home</a> · <a href="/writing/">writing</a> · <a href="/book-shelf/">book shelf</a> · <a href="/projects/">projects</a>`) {
@@ -179,7 +181,7 @@ func TestMermaidAssets(t *testing.T) {
 		}
 	}
 	post := string(files["/writing/diagram/"])
-	if !strings.Contains(post, "<pre><code class=\"language-mermaid\">flowchart LR\n  A --&gt; B\n</code></pre>") {
+	if !strings.Contains(post, `data-block-kind="diagram" data-block-index="0"><code class="language-mermaid">flowchart LR`+"\n  A --&gt; B\n</code></pre>") {
 		t.Error("Mermaid code fence is not available to the loader as plain text")
 	}
 	if !strings.Contains(post, `<script type="module" src="/mermaid.js"></script>`) {

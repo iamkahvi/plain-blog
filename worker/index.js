@@ -68,13 +68,23 @@ async function handleGetInteractions(request, env, url) {
   }
 
   const commentsResult = await env.DB.prepare(
-    `SELECT c.id, u.handle AS author, c.body, c.created_at AS createdAt
+    `SELECT
+       c.id,
+       c.parent_id AS parentId,
+       c.user_id AS userId,
+       u.handle AS author,
+       c.body,
+       c.created_at AS createdAt,
+       (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id = c.id) AS likeCount,
+       CASE WHEN ?2 IS NOT NULL AND EXISTS (
+         SELECT 1 FROM comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?2
+       ) THEN 1 ELSE 0 END AS liked
      FROM comments c
      JOIN users u ON u.id = c.user_id
      WHERE c.post_path = ?1 AND c.deleted_at IS NULL
      ORDER BY c.created_at ASC, c.rowid ASC`,
   )
-    .bind(postPath)
+    .bind(postPath, user ? user.id : null)
     .all();
 
   return json({
@@ -84,9 +94,13 @@ async function handleGetInteractions(request, env, url) {
     user: user ? { handle: user.handle, isAdmin: user.isAdmin } : null,
     comments: (commentsResult?.results || []).map((row) => ({
       id: row.id,
+      parentId: row.parentId ?? null,
       author: row.author,
       body: row.body,
       createdAt: row.createdAt,
+      likeCount: Number(row.likeCount ?? 0),
+      liked: Boolean(row.liked),
+      canDelete: Boolean(user && (user.isAdmin || row.userId === user.id)),
     })),
   });
 }
@@ -157,6 +171,25 @@ async function handleCreateComment(request, env, url) {
     return json({ error: "Post not found." }, 404);
   }
 
+  let parentId = null;
+  if (payload?.parentId !== undefined && payload?.parentId !== null && payload?.parentId !== "") {
+    if (typeof payload.parentId !== "string" || payload.parentId.length > 64) {
+      return json({ error: "Invalid parent comment ID." }, 400);
+    }
+    const parent = await env.DB.prepare(
+      "SELECT id, post_path, parent_id, deleted_at FROM comments WHERE id = ?1",
+    )
+      .bind(payload.parentId)
+      .first();
+    if (!parent || parent.deleted_at !== null || parent.post_path !== postPath) {
+      return json({ error: "Parent comment not found." }, 404);
+    }
+    if (parent.parent_id !== null) {
+      return json({ error: "Replies can only target top-level comments." }, 400);
+    }
+    parentId = parent.id;
+  }
+
   if (!user.isAdmin) {
     const recent = await env.DB.prepare(
       "SELECT created_at FROM comments WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 1",
@@ -174,22 +207,77 @@ async function handleCreateComment(request, env, url) {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   await env.DB.prepare(
-    "INSERT INTO comments (id, post_path, user_id, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+    "INSERT INTO comments (id, post_path, parent_id, user_id, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
   )
-    .bind(id, postPath, user.id, body, createdAt)
+    .bind(id, postPath, parentId, user.id, body, createdAt)
     .run();
 
   return json(
     {
       comment: {
         id,
+        parentId,
         author: user.handle,
         body,
         createdAt,
+        likeCount: 0,
+        liked: false,
+        canDelete: true,
       },
     },
     201,
   );
+}
+
+async function handleToggleCommentLike(request, env, url, commentId) {
+  if (!env.DB) return json({ error: "Database is not configured." }, 500);
+  if (!isSameOriginRequest(request, url.origin)) {
+    return json({ error: "Cross-origin request rejected." }, 403);
+  }
+  const user = await getSessionUser(request, env);
+  if (!user) return json({ error: "Sign in to like this comment." }, 401);
+  if (!commentId || commentId.length > 64) {
+    return json({ error: "Invalid comment ID." }, 400);
+  }
+
+  const comment = await env.DB.prepare(
+    "SELECT id FROM comments WHERE id = ?1 AND deleted_at IS NULL",
+  )
+    .bind(commentId)
+    .first();
+  if (!comment) {
+    return json({ error: "Comment not found." }, 404);
+  }
+
+  const deleted = await env.DB.prepare(
+    "DELETE FROM comment_likes WHERE comment_id = ?1 AND user_id = ?2",
+  )
+    .bind(commentId, user.id)
+    .run();
+
+  let liked;
+  if ((deleted?.meta?.changes ?? 0) > 0) {
+    liked = false;
+  } else {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO comment_likes (comment_id, user_id) VALUES (?1, ?2)",
+    )
+      .bind(commentId, user.id)
+      .run();
+    liked = true;
+  }
+
+  const countRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM comment_likes WHERE comment_id = ?1",
+  )
+    .bind(commentId)
+    .first();
+
+  return json({
+    id: commentId,
+    liked,
+    likeCount: Number(countRow?.count ?? 0),
+  });
 }
 
 async function handleDeleteComment(request, env, url, commentId) {
@@ -199,20 +287,28 @@ async function handleDeleteComment(request, env, url, commentId) {
   }
   const user = await getSessionUser(request, env);
   if (!user) return json({ error: "Sign in required." }, 401);
-  if (!user.isAdmin) return json({ error: "Admin access required." }, 403);
   if (!commentId || commentId.length > 64) {
     return json({ error: "Invalid comment ID." }, 400);
   }
 
-  const result = await env.DB.prepare(
-    "UPDATE comments SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1 AND deleted_at IS NULL",
+  const existing = await env.DB.prepare(
+    "SELECT id, user_id FROM comments WHERE id = ?1 AND deleted_at IS NULL",
+  )
+    .bind(commentId)
+    .first();
+  if (!existing) {
+    return json({ error: "Comment not found." }, 404);
+  }
+  if (!user.isAdmin && existing.user_id !== user.id) {
+    return json({ error: "You can only delete your own comments." }, 403);
+  }
+
+  await env.DB.prepare(
+    "UPDATE comments SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE (id = ?1 OR parent_id = ?1) AND deleted_at IS NULL",
   )
     .bind(commentId)
     .run();
 
-  if ((result?.meta?.changes ?? 0) === 0) {
-    return json({ error: "Comment not found." }, 404);
-  }
   return json({ ok: true, id: commentId });
 }
 
@@ -245,6 +341,12 @@ export function createWorker({ fetcher = fetch } = {}) {
       if (pathname === "/api/posts/comments") {
         if (request.method !== "POST") return json({ error: "Method not allowed." }, 405);
         return handleCreateComment(request, env, url);
+      }
+
+      const commentLikeMatch = pathname.match(/^\/api\/posts\/comments\/([^/]+)\/like$/);
+      if (commentLikeMatch) {
+        if (request.method !== "POST") return json({ error: "Method not allowed." }, 405);
+        return handleToggleCommentLike(request, env, url, decodeURIComponent(commentLikeMatch[1]));
       }
 
       const deleteMatch = pathname.match(/^\/api\/posts\/comments\/([^/]+)$/);

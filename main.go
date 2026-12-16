@@ -21,7 +21,11 @@ func main() {
 		if err := loadDevEnv("."); err != nil {
 			log.Fatal(err)
 		}
-		log.Fatal(serve(".", "127.0.0.1:8080"))
+		addr := os.Getenv("BLOG_DEV_ADDR")
+		if addr == "" {
+			addr = "127.0.0.1:8080"
+		}
+		log.Fatal(serve(".", addr))
 	}
 	files, err := build(".")
 	if err == nil {

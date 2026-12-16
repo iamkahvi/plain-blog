@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatCommentDate, initInteractions, likeLabel } from "../public/interactions.js";
+import { commentCountLabel, formatCommentDate, initInteractions, likeLabel } from "../public/interactions.js";
 
 class FakeNode {
   constructor(tagName) {
@@ -82,6 +82,9 @@ function createFakeDom(postPath = "/writing/first/") {
     createElement(tag) {
       return new FakeNode(tag);
     },
+    createElementNS(_ns, tag) {
+      return new FakeNode(tag);
+    },
     createTextNode(text) {
       const node = new FakeNode("#text");
       node.textContent = text;
@@ -100,11 +103,16 @@ function createFakeDom(postPath = "/writing/first/") {
   return { root, document, window, assigned };
 }
 
-test("formatters render lowercase dates and like labels", () => {
-  assert.equal(formatCommentDate("2026-12-09T07:30:00.000Z"), "december 9, 2026");
-  assert.equal(likeLabel(0, false), "♡ 0 likes");
-  assert.equal(likeLabel(1, true), "♥ 1 like");
-  assert.equal(likeLabel(4, true), "♥ 4 likes");
+test("formatters render short dates and interaction labels", () => {
+  const now = new Date("2026-12-10T00:00:00.000Z");
+  assert.equal(formatCommentDate("2026-12-09T07:30:00.000Z", now), "dec 9");
+  assert.equal(formatCommentDate("2025-12-09T07:30:00.000Z", now), "dec 9, 2025");
+  assert.equal(likeLabel(0), "0 likes");
+  assert.equal(likeLabel(1), "1 like");
+  assert.equal(likeLabel(4), "4 likes");
+  assert.equal(commentCountLabel(0), "0 comments");
+  assert.equal(commentCountLabel(1), "1 comment");
+  assert.equal(commentCountLabel(3), "3 comments");
 });
 
 test("section stays hidden when API is unavailable", async () => {
@@ -137,8 +145,18 @@ test("signed-out visitor sees counts and clicking like redirects to Google sign-
   assert.equal(ok, true);
   assert.equal(root.hidden, false);
 
-  const likeButton = root.findAll((node) => node.className === "like-button")[0];
-  assert.equal(likeButton.textContent, "♡ 2 likes");
+  const likeButton = root.findAll((node) => node.className.includes("like-button"))[0];
+  assert.equal(likeButton.textContent, "♡2");
+  assert.equal(likeButton.getAttribute("aria-label"), "2 likes, like this post");
+  const commentPill = root.findAll((node) => node.className.includes("comment-count-pill"))[0];
+  assert.equal(commentPill.textContent, "1");
+  assert.equal(commentPill.getAttribute("aria-label"), "1 comment");
+  assert.equal(root.findAll((node) => node.className === "interactions-auth").length, 0);
+  const signInNote = root.findAll((node) => node.className === "comment-signin-note")[0];
+  assert.equal(signInNote.textContent, "sign in to like and comment");
+  const bylines = root.findAll((node) => node.className === "comment-byline");
+  assert.equal(bylines.length, 1);
+  assert.match(bylines[0].textContent, /^alex · dec 9/);
   await likeButton.dispatch("click");
   assert.deepEqual(assigned, ["/api/auth/login?returnTo=%2Fwriting%2Ffirst%2F"]);
 
@@ -148,7 +166,7 @@ test("signed-out visitor sees counts and clicking like redirects to Google sign-
   assert.equal(root.findAll((node) => node.tagName === "form").length, 0);
 });
 
-test("signed-in admin can like, post a comment, and delete with confirmation", async () => {
+test("signed-in admin can like posts/comments, post replies, and cascade-delete", async () => {
   const { root, document, window } = createFakeDom("/writing/first/");
   const calls = [];
   const ok = await initInteractions({
@@ -169,17 +187,42 @@ test("signed-in admin can like, post a comment, and delete with confirmation", a
         return Response.json({ liked: true, likeCount: 1 });
       }
       if (url === "/api/posts/comments") {
+        const parsed = JSON.parse(options.body);
+        if (parsed.parentId) {
+          return Response.json(
+            {
+              comment: {
+                id: "c-reply",
+                parentId: parsed.parentId,
+                author: "iamkahvi",
+                body: parsed.body,
+                createdAt: "2026-12-09T08:05:00.000Z",
+                likeCount: 0,
+                liked: false,
+                canDelete: true,
+              },
+            },
+            { status: 201 },
+          );
+        }
         return Response.json(
           {
             comment: {
               id: "c-new",
+              parentId: null,
               author: "iamkahvi",
-              body: "First comment",
+              body: parsed.body,
               createdAt: "2026-12-09T08:00:00.000Z",
+              likeCount: 0,
+              liked: false,
+              canDelete: true,
             },
           },
           { status: 201 },
         );
+      }
+      if (url === "/api/posts/comments/c-new/like" && options.method === "POST") {
+        return Response.json({ id: "c-new", liked: true, likeCount: 1 });
       }
       if (url === "/api/posts/comments/c-new" && options.method === "DELETE") {
         return Response.json({ ok: true, id: "c-new" });
@@ -189,19 +232,40 @@ test("signed-in admin can like, post a comment, and delete with confirmation", a
   });
   assert.equal(ok, true);
 
-  // Toggle like.
-  const likeButton = root.findAll((node) => node.className === "like-button")[0];
+  // Toggle post like.
+  const likeButton = root.findAll((node) => node.className.includes("like-button"))[0];
   await likeButton.dispatch("click");
-  assert.equal(root.findAll((node) => node.className === "like-button")[0].textContent, "♥ 1 like");
+  assert.equal(root.findAll((node) => node.className.includes("like-button"))[0].textContent, "♥1");
 
-  // Submit comment.
+  // Submit top-level comment.
   const textarea = root.findAll((node) => node.tagName === "textarea")[0];
   await textarea.dispatch("input", { target: { value: "First comment" } });
   const form = root.findAll((node) => node.tagName === "form")[0];
   await form.dispatch("submit", { preventDefault() {} });
   assert.equal(root.findAll((node) => node.className === "comment-item").length, 1);
 
-  // Two-step admin delete.
+  // Like the comment.
+  const commentLikeBtn = root.findAll((node) => node.className.includes("comment-like-button"))[0];
+  assert.equal(commentLikeBtn.textContent, "♡0");
+  await commentLikeBtn.dispatch("click");
+  assert.equal(root.findAll((node) => node.className.includes("comment-like-button"))[0].textContent, "♥1");
+
+  // Open inline reply form and post a reply.
+  const replyButton = root.findAll((node) => node.className.includes("comment-reply-button"))[0];
+  assert.equal(replyButton.textContent, "0");
+  await replyButton.dispatch("click");
+  const replyForm = root.findAll((node) => node.className.includes("reply-form"))[0];
+  const replyTextarea = replyForm.findAll((node) => node.tagName === "textarea")[0];
+  await replyTextarea.dispatch("input", { target: { value: "A reply" } });
+  await replyForm.dispatch("submit", { preventDefault() {} });
+
+  const replyItems = root.findAll((node) => node.className === "comment-reply-item");
+  assert.equal(replyItems.length, 1);
+  assert.equal(root.findAll((node) => node.className.includes("comment-reply-button"))[0].textContent, "1");
+  // Replies do not render a reply button (1-level limit).
+  assert.equal(replyItems[0].findAll((node) => node.className.includes("comment-reply-button")).length, 0);
+
+  // Two-step admin delete on parent removes both parent and child reply.
   const deleteButton = root.findAll((node) => node.className.includes("comment-delete"))[0];
   assert.equal(deleteButton.textContent, "delete");
   await deleteButton.dispatch("click");
@@ -211,5 +275,6 @@ test("signed-in admin can like, post a comment, and delete with confirmation", a
   await confirmButton.dispatch("click");
 
   assert.equal(root.findAll((node) => node.className === "comment-item").length, 0);
+  assert.equal(root.findAll((node) => node.className === "comment-reply-item").length, 0);
   assert.ok(calls.some((call) => call.url === "/api/posts/comments/c-new" && call.method === "DELETE"));
 });
