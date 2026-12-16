@@ -17,17 +17,114 @@ pub fn load_dev_env(root: &Path) -> Result<(), String> {
             return Err(format!("open {}: {reason}", path.display()));
         }
     };
-    let source =
-        std::str::from_utf8(&source).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
-    let values = parse_env(source)?;
+    #[cfg(unix)]
+    let (values, marker) = parse_env_bytes(&source)?;
+    #[cfg(not(unix))]
+    let values = {
+        let source = std::str::from_utf8(&source)
+            .map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
+        parse_env(source)?
+    };
 
     for (key, value) in values {
         if std::env::var_os(&key).is_some() || !valid_env_pair(&key, &value) {
             continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let value = match marker {
+                Some(marker) => decode_env_value(&value, marker),
+                None => value.into_bytes(),
+            };
+            std::env::set_var(key, std::ffi::OsString::from_vec(value));
+        }
+        #[cfg(not(unix))]
         std::env::set_var(key, value);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn parse_env_bytes(source: &[u8]) -> Result<(HashMap<String, String>, Option<char>), String> {
+    match std::str::from_utf8(source) {
+        Ok(source) => Ok((parse_env(source)?, None)),
+        Err(_) => {
+            let marker = '\u{e000}';
+            let encoded = encode_env_source(source, marker);
+            Ok((parse_env(&encoded)?, Some(marker)))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn encode_env_source(source: &[u8], marker: char) -> String {
+    let mut encoded = String::with_capacity(source.len());
+    let mut remaining = source;
+
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                push_escaped_text(&mut encoded, valid, marker);
+                break;
+            }
+            Err(error) => {
+                let valid_end = error.valid_up_to();
+                let valid =
+                    std::str::from_utf8(&remaining[..valid_end]).expect("valid UTF-8 prefix");
+                push_escaped_text(&mut encoded, valid, marker);
+
+                let invalid_len = error.error_len().unwrap_or(remaining.len() - valid_end);
+                for byte in &remaining[valid_end..valid_end + invalid_len] {
+                    encoded.push(marker);
+                    encoded.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
+                    encoded.push(char::from_digit((byte & 0x0f) as u32, 16).unwrap());
+                }
+                remaining = &remaining[valid_end + invalid_len..];
+            }
+        }
+    }
+
+    encoded
+}
+
+#[cfg(unix)]
+fn push_escaped_text(encoded: &mut String, source: &str, marker: char) {
+    for character in source.chars() {
+        encoded.push(character);
+        if character == marker {
+            encoded.push(marker);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn decode_env_value(value: &str, marker: char) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut marker_buffer = [0; 4];
+    let marker_bytes = marker.encode_utf8(&mut marker_buffer).as_bytes();
+    let mut characters = value.chars();
+
+    while let Some(character) = characters.next() {
+        if character != marker {
+            let mut buffer = [0; 4];
+            decoded.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            continue;
+        }
+
+        let next = characters.next().expect("escaped marker sequence");
+        if next == marker {
+            decoded.extend_from_slice(marker_bytes);
+            continue;
+        }
+
+        let low = characters.next().expect("encoded byte sequence");
+        let high = next.to_digit(16).expect("encoded byte high nibble") as u8;
+        let low = low.to_digit(16).expect("encoded byte low nibble") as u8;
+        decoded.push((high << 4) | low);
+    }
+
+    decoded
 }
 
 fn valid_env_pair(key: &str, value: &str) -> bool {
@@ -266,7 +363,7 @@ fn is_unicode_space(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_env;
+    use super::{load_dev_env, parse_env};
     use std::collections::HashMap;
 
     #[test]
@@ -327,5 +424,39 @@ mod tests {
     #[test]
     fn empty_input_produces_an_empty_map() {
         assert_eq!(parse_env("").unwrap(), HashMap::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loads_non_utf8_values_as_unix_environment_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let key = format!(
+            "BLOG_DEV_ENV_NON_UTF8_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = std::env::temp_dir().join(format!("{key}_root"));
+        std::fs::create_dir_all(&root).unwrap();
+        let value = b"before\xff\xee\x80\x80after";
+        let mut contents = key.as_bytes().to_vec();
+        contents.push(b'=');
+        contents.extend_from_slice(value);
+        contents.push(b'\n');
+        std::fs::write(root.join(".env.local"), contents).unwrap();
+
+        let original = std::env::var_os(&key);
+        std::env::remove_var(&key);
+        let result = load_dev_env(&root);
+        let loaded = std::env::var_os(&key);
+        match original {
+            Some(value) => std::env::set_var(&key, value),
+            None => std::env::remove_var(&key),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+        assert_eq!(loaded.unwrap().as_os_str().as_bytes(), value);
     }
 }

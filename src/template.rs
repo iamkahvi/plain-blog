@@ -835,7 +835,7 @@ enum Value {
     String(String),
     SafeHtml(String),
     List(Vec<Value>),
-    Object(HashMap<String, Value>),
+    Object(Vec<(String, Value)>),
     Function(String),
     Method(String, Box<Value>),
 }
@@ -928,7 +928,7 @@ fn book_value(book: &Book) -> Value {
         Value::Object(fields) => fields,
         _ => unreachable!(),
     };
-    fields.insert("ID".to_owned(), Value::string(&book.id));
+    fields.push(("ID".to_owned(), Value::string(&book.id)));
     Value::Object(fields)
 }
 
@@ -1228,8 +1228,9 @@ fn get_field(value: Value, field: &str) -> Result<Value, String> {
     }
     match value {
         Value::Object(fields) => fields
-            .get(field)
-            .cloned()
+            .iter()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| value.clone())
             .ok_or_else(|| format!("can't evaluate field {field} on object")),
         Value::Null => Err(format!("can't evaluate field {field} on nil")),
         _ => Err(format!("can't evaluate field {field}")),
@@ -1239,18 +1240,12 @@ fn get_field(value: Value, field: &str) -> Result<Value, String> {
 fn call_method(name: &str, receiver: Value, args: Vec<Value>) -> Result<Value, String> {
     match name {
         "Link" if args.len() == 1 => {
-            let article = match receiver {
-                Value::Object(fields) => Value::Object(fields),
+            let mut fields = match receiver {
+                Value::Object(fields) => fields,
                 _ => return Err("Link method requires an article".to_owned()),
             };
-            let rel = string_value(&args[0]);
-            match article {
-                Value::Object(mut fields) => {
-                    fields.insert("Rel".to_owned(), Value::String(rel));
-                    Ok(Value::Object(fields))
-                }
-                _ => unreachable!(),
-            }
+            fields.push(("Rel".to_owned(), Value::String(string_value(&args[0]))));
+            Ok(Value::Object(fields))
         }
         "Link" => Err("Link method requires one argument".to_owned()),
         _ => Err(format!("unknown method {name}")),
@@ -1461,8 +1456,9 @@ fn index_values(args: &[Value]) -> Result<Value, String> {
                     .ok_or_else(|| "index out of range".to_owned())?
             }
             (Value::Object(fields), Value::String(key)) => fields
-                .get(key)
-                .cloned()
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
                 .ok_or_else(|| format!("map has no key {key:?}"))?,
             (Value::String(text), Value::Int(index)) => {
                 let byte = *index as usize;
@@ -1568,13 +1564,13 @@ fn display(value: &Value) -> String {
             values.iter().map(display).collect::<Vec<_>>().join(" ")
         ),
         Value::Object(fields) => {
-            let mut names: Vec<_> = fields.keys().collect();
-            names.sort();
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by(|left, right| left.0.cmp(&right.0));
             format!(
                 "map[{}]",
-                names
+                fields
                     .into_iter()
-                    .map(|name| format!("{name}:{}", display(&fields[name])))
+                    .map(|(name, value)| format!("{name}:{}", display(value)))
                     .collect::<Vec<_>>()
                     .join(" ")
             )
@@ -1612,22 +1608,13 @@ fn range_values(value: &Value) -> Result<Vec<(Value, Value)>, String> {
             .map(|(index, value)| (Value::Int(index as i64), value.clone()))
             .collect()),
         Value::Object(fields) => {
-            let mut keys: Vec<_> = fields.keys().collect();
-            keys.sort();
-            Ok(keys
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by(|left, right| left.0.cmp(&right.0));
+            Ok(fields
                 .into_iter()
-                .map(|key| (Value::String(key.clone()), fields[key].clone()))
+                .map(|(key, value)| (Value::String(key.clone()), value.clone()))
                 .collect())
         }
-        Value::String(text) => Ok(text
-            .char_indices()
-            .map(|(index, character)| {
-                (
-                    Value::Int(index as i64),
-                    Value::String(character.to_string()),
-                )
-            })
-            .collect()),
         Value::Int(length) if *length >= 0 => Ok((0..*length)
             .map(|index| (Value::Int(index), Value::Int(index)))
             .collect()),
@@ -1696,15 +1683,71 @@ fn escape_js_string(value: &str) -> String {
     output
 }
 
-fn js_expression(value: &Value) -> String {
+fn js_expression(value: &Value) -> Result<String, String> {
     match value {
         Value::String(value) | Value::SafeHtml(value) => {
-            format!("\"{}\"", escape_js_string(value))
+            Ok(format!("\"{}\"", escape_js_string(value)))
         }
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) => display(value),
-        Value::Null => "null".to_owned(),
-        _ => format!("\"{}\"", escape_js_string(&display(value))),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => Ok(display(value)),
+        Value::Null => Ok("null".to_owned()),
+        Value::List(_) | Value::Object(_) => js_json(value),
+        Value::Function(_) | Value::Method(_, _) => Err(format!(
+            "cannot serialize {} as a JavaScript value",
+            type_name(value)
+        )),
     }
+}
+
+fn js_json(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null => Ok("null".to_owned()),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => Ok(display(value)),
+        Value::String(value) | Value::SafeHtml(value) => Ok(json_string(value)),
+        Value::List(values) => Ok(format!(
+            "[{}]",
+            values
+                .iter()
+                .map(js_json)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        )),
+        Value::Object(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(name, value)| Ok(format!("{}:{}", json_string(name), js_json(value)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(format!("{{{}}}", fields.join(",")))
+        }
+        Value::Function(_) | Value::Method(_, _) => Err(format!(
+            "cannot serialize {} as a JavaScript value",
+            type_name(value)
+        )),
+    }
+}
+
+fn json_string(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{000c}' => output.push_str("\\f"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '<' => output.push_str("\\u003c"),
+            '>' => output.push_str("\\u003e"),
+            '&' => output.push_str("\\u0026"),
+            '\u{2028}' => output.push_str("\\u2028"),
+            '\u{2029}' => output.push_str("\\u2029"),
+            ch if ch.is_control() => output.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+    output
 }
 
 fn escape_js_in_quote(value: &Value, quote: char) -> String {
@@ -1914,6 +1957,7 @@ fn url_normalize(value: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Text,
+    Rcdata,
     TagName,
     BeforeAttr,
     AttrName,
@@ -1951,6 +1995,27 @@ enum UrlPart {
     Fragment,
 }
 
+fn closing_tag_at(bytes: &[u8], at: usize, tag: &str) -> bool {
+    let Some(name_start) = at.checked_add(2) else {
+        return false;
+    };
+    let Some(name_end) = name_start.checked_add(tag.len()) else {
+        return false;
+    };
+    if !bytes
+        .get(at..name_start)
+        .is_some_and(|prefix| prefix == b"</")
+        || !bytes
+            .get(name_start..name_end)
+            .is_some_and(|name| name.eq_ignore_ascii_case(tag.as_bytes()))
+    {
+        return false;
+    }
+    bytes
+        .get(name_end)
+        .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'))
+}
+
 impl Default for HtmlContext {
     fn default() -> Self {
         Self {
@@ -1978,13 +2043,13 @@ impl HtmlContext {
             }
         }
         match self.mode {
-            Mode::Text => Ok(escape_html(&display(value))),
+            Mode::Text | Mode::Rcdata => Ok(escape_html(&display(value))),
             Mode::AttrDouble | Mode::AttrSingle | Mode::AttrUnquoted => {
                 let unquoted = self.mode == Mode::AttrUnquoted;
                 let result = if is_js_attr(&self.attr) {
                     match self.js_quote {
                         Some(quote) => escape_js_in_quote(value, quote),
-                        None => js_expression(value),
+                        None => js_expression(value)?,
                     }
                 } else if self.attr.eq_ignore_ascii_case("style") {
                     if self.css_url {
@@ -2006,7 +2071,7 @@ impl HtmlContext {
             }
             Mode::Script => match self.js_quote {
                 Some(quote) => Ok(escape_js_in_quote(value, quote)),
-                None => Ok(js_expression(value)),
+                None => js_expression(value),
             },
             Mode::Style => {
                 if self.css_url {
@@ -2248,11 +2313,19 @@ impl HtmlContext {
                         at += 1;
                     }
                 }
+                Mode::Rcdata => {
+                    if closing_tag_at(bytes, at, &self.tag) {
+                        self.closing_tag = true;
+                        self.tag.clear();
+                        self.attr.clear();
+                        self.mode = Mode::TagName;
+                        at += 2;
+                    } else {
+                        at += 1;
+                    }
+                }
                 Mode::Script => {
-                    if bytes
-                        .get(at..at + 8)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"</script"))
-                    {
+                    if closing_tag_at(bytes, at, "script") {
                         self.closing_tag = true;
                         self.tag.clear();
                         self.attr.clear();
@@ -2264,10 +2337,7 @@ impl HtmlContext {
                     }
                 }
                 Mode::Style => {
-                    if bytes
-                        .get(at..at + 7)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"</style"))
-                    {
+                    if closing_tag_at(bytes, at, "style") {
                         self.closing_tag = true;
                         self.tag.clear();
                         self.attr.clear();
@@ -2295,6 +2365,7 @@ impl HtmlContext {
             self.mode = match self.tag.as_str() {
                 "script" => Mode::Script,
                 "style" => Mode::Style,
+                "textarea" | "title" => Mode::Rcdata,
                 _ => Mode::Text,
             };
         }
@@ -2608,6 +2679,52 @@ mod tests {
         );
         let output = Template::parse_file(path).unwrap().render(&page()).unwrap();
         assert_eq!(output, "A02.03B <b>A &lt;title&gt;</b>\n");
+    }
+
+    #[test]
+    fn custom_disk_layout_uses_contextual_escaping_for_added_markup() {
+        let dir = TestDir::new();
+        let path = dir.put(
+            "layout.html",
+            "<title>{{.Title}}</title><main><h1>{{.Title}}</h1>{{.Article.Body}}<a href=\"{{.Canonical}}\">link</a><script>const nav = {{.Nav}}; const article = {{.Article}};</script><textarea>{{.Title}}</textarea></main>",
+        );
+        let mut data = page();
+        data.nav[0].title = "<Home &>".to_owned();
+        let output = Template::parse_file(&path).unwrap().render(&data).unwrap();
+        assert_eq!(
+            output,
+            "<title>A &lt;title&gt;</title><main><h1>A &lt;title&gt;</h1><p>trusted & raw</p><a href=\"https://example.test/a?x=1&amp;y=2\">link</a><script>const nav = [{\"Title\":\"\\u003cHome \\u0026\\u003e\",\"URL\":\"/\"}]; const article = {\"Title\":\"A \\u003ctitle\\u003e\",\"Description\":\"\",\"Date\":\"2024-02-03\",\"URL\":\"\",\"Substack\":\"\",\"Author\":\"\",\"Permalink\":\"\",\"Render\":\"\",\"Published\":null,\"Body\":\"\\u003cp\\u003etrusted \\u0026 raw\\u003c/p\\u003e\"};</script><textarea>A &lt;title&gt;</textarea></main>"
+        );
+
+        fs::write(&path, "<p>{{.Title}}</p>").unwrap();
+        assert_eq!(
+            Template::parse_file(path).unwrap().render(&data).unwrap(),
+            "<p>A &lt;title&gt;</p>"
+        );
+    }
+
+    #[test]
+    fn rcdata_and_script_closing_tags_keep_their_html_context() {
+        let dir = TestDir::new();
+        let path = dir.put(
+            "raw-text.html",
+            "<textarea><script>{{.Title}}</script></textarea><script>const value = 1;</scriptx>{{.Title}}</script>",
+        );
+        assert_eq!(
+            Template::parse_file(path).unwrap().render(&page()).unwrap(),
+            "<textarea><script>A &lt;title&gt;</script></textarea><script>const value = 1;</scriptx>\"A \\u003ctitle\\u003e\"</script>"
+        );
+    }
+
+    #[test]
+    fn ranging_over_strings_returns_an_error() {
+        let dir = TestDir::new();
+        let path = dir.put("string-range.html", "{{range .Title}}{{.}}{{end}}");
+        let error = Template::parse_file(path)
+            .unwrap()
+            .render(&page())
+            .unwrap_err();
+        assert!(error.contains("range can't iterate over string"), "{error}");
     }
 
     #[test]

@@ -96,6 +96,24 @@ fn build_command_uses_current_directory_and_preserves_dist_on_error() {
 }
 
 #[test]
+fn dev_accepts_a_missing_dotenv_file() {
+    let root = std::env::temp_dir().join(format!("blog-cli-missing-dotenv-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_blog"))
+        .arg("dev")
+        .current_dir(&root)
+        .env_remove("BLOG_CONTENT_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("site.yaml"), "{error}");
+    assert!(!error.contains("unexpected character"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn dev_loads_dotenv_without_overriding_shell_values() {
     let root = std::env::temp_dir().join(format!("blog-cli-dev-env-{}", std::process::id()));
     let local = root.join("local-content");

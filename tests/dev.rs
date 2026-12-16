@@ -121,6 +121,28 @@ fn wire(addr: std::net::SocketAddr, method: &str, path: &str) -> String {
     data
 }
 
+fn persistent_response(addr: std::net::SocketAddr, method: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    let mut byte = [0];
+    while !response.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        response.push(byte[0]);
+    }
+    let mut body = [0; 15];
+    stream.read_exact(&mut body).unwrap();
+    response.extend_from_slice(&body);
+    String::from_utf8(response).unwrap()
+}
+
 fn wait_version(addr: std::net::SocketAddr, version: &str) {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
@@ -167,6 +189,13 @@ fn listener_serves_and_watches_real_site_without_writing_dist() {
         malformed,
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request"
     );
+    let persistent_malformed = persistent_response(addr, "GET", "/%zz");
+    assert!(persistent_malformed.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(persistent_malformed.contains("Connection: close\r\n"));
+    // tiny_http does not let the handler close a persistent connection.
+    // The length keeps this response readable until the server can close it like Go.
+    assert!(persistent_malformed.contains("Content-Length: 15\r\n"));
+    assert!(persistent_malformed.ends_with("\r\n\r\n400 Bad Request"));
 
     fixture.put(
         "content/home/home.md",

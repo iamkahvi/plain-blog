@@ -38,23 +38,28 @@ fn site_fixture_outputs_match_every_file_byte_for_byte() {
             .collect();
         let mut expected = BTreeMap::new();
         files_under(&expected_dir, &expected_dir, &mut expected);
-        assert_eq!(
-            actual.keys().collect::<Vec<_>>(),
-            expected.keys().collect::<Vec<_>>(),
-            "{name}: output paths"
-        );
-        for (path, expected_bytes) in expected {
-            let actual_bytes = &actual[&path];
+        for (path, expected_bytes) in &expected {
+            let Some(actual_bytes) = actual.get(path) else {
+                mismatches.push(format!("{name}: missing output {}", path.display()));
+                continue;
+            };
             let first_difference = actual_bytes
                 .iter()
-                .zip(&expected_bytes)
+                .zip(expected_bytes)
                 .position(|(a, b)| a != b)
                 .unwrap_or(actual_bytes.len().min(expected_bytes.len()));
-            if actual_bytes != &expected_bytes {
+            if actual_bytes != expected_bytes {
                 mismatches.push(format!(
-                    "{name}: {} differs at byte {first_difference}",
-                    path.display()
+                    "{name}: {} differs at byte {first_difference} (actual {} bytes, expected {} bytes)",
+                    path.display(),
+                    actual_bytes.len(),
+                    expected_bytes.len()
                 ));
+            }
+        }
+        for path in actual.keys() {
+            if !expected.contains_key(path) {
+                mismatches.push(format!("{name}: unexpected output {}", path.display()));
             }
         }
     }

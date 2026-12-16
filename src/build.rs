@@ -331,7 +331,7 @@ fn walk_public(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_with_content, write_site};
+    use super::{build, build_with_content, write_site};
     use std::collections::HashMap;
     use std::env;
     use std::fs;
@@ -587,6 +587,52 @@ mod tests {
         let files = build_with_content(&root.0, external.build_content()).unwrap();
         assert!(text(&files, "/writing/external/").contains("External content."));
         assert!(!files.contains_key("/writing/first/"));
+    }
+
+    #[test]
+    fn build_uses_external_content_directory_from_environment() {
+        if let Some(root) = env::var_os("BLOG_TEST_EXTERNAL_ROOT") {
+            let root = Path::new(&root);
+            let external = Path::new(&env::var_os("BLOG_CONTENT_DIR").unwrap()).to_path_buf();
+            let before = crate::dev::fingerprint(root).unwrap();
+            let files = build(root).unwrap();
+            assert!(text(&files, "/writing/external/").contains("External content."));
+            assert!(!files.contains_key("/writing/first/"));
+            fs::write(external.join("writing/posts/added.md"), "added content").unwrap();
+            let after = crate::dev::fingerprint(root).unwrap();
+            assert_ne!(
+                before, after,
+                "external content changes must affect the fingerprint"
+            );
+            return;
+        }
+
+        let root = fixture();
+        let external = TestRoot::new();
+        for name in [
+            "home/home.md",
+            "writing/writing.md",
+            "projects/projects.md",
+            "book-shelf/book-shelf.md",
+        ] {
+            let contents = fs::read(root.build_content().join(name)).unwrap();
+            external.put(&format!("content/{name}"), contents);
+        }
+        external.put(
+            "content/writing/posts/external.md",
+            "---\ntitle: External\ndate: 2024-01-01\n---\nExternal content.\n",
+        );
+
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "build::tests::build_uses_external_content_directory_from_environment",
+            ])
+            .env("BLOG_TEST_EXTERNAL_ROOT", &root.0)
+            .env("BLOG_CONTENT_DIR", external.build_content())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -893,6 +939,75 @@ url("/fonts/GeistSerif-Regular.woff2") url("/fonts/libre-baskerville-latin-wght-
             "{}",
             canonical_errors.join("; ")
         );
+    }
+
+    #[test]
+    fn fingerprint_tracks_layout_and_stylesheet_changes() {
+        let root = fixture();
+        let mut stamp = crate::dev::fingerprint(&root.0).unwrap();
+        for (path, contents) in [
+            ("templates/layout.html", "changed layout"),
+            ("public/style.css", "changed stylesheet"),
+        ] {
+            root.put(path, contents);
+            let next = crate::dev::fingerprint(&root.0).unwrap();
+            assert_ne!(stamp, next, "change to {path} must affect the fingerprint");
+            stamp = next;
+        }
+    }
+
+    #[test]
+    fn site_config_changes_apply_to_each_build() {
+        let root = fixture();
+        let first_stamp = crate::dev::fingerprint(&root.0).unwrap();
+        let first = build_fixture(&root);
+        assert!(text(&first, "/")
+            .contains("<link rel=\"canonical\" href=\"https://test.example.org/\">"));
+
+        root.put("site.yaml", "domain: new-blog.example.org\n");
+        let updated_stamp = crate::dev::fingerprint(&root.0).unwrap();
+        assert_ne!(
+            first_stamp, updated_stamp,
+            "site config changes must affect the fingerprint"
+        );
+        let updated = build_fixture(&root);
+        assert!(text(&updated, "/")
+            .contains("<link rel=\"canonical\" href=\"https://new-blog.example.org/\">"));
+        assert!(text(&updated, "/sitemap.xml").contains("https://new-blog.example.org/"));
+        assert!(!text(&updated, "/sitemap.xml").contains("https://test.example.org/"));
+
+        fs::remove_file(root.0.join("site.yaml")).unwrap();
+        let error = build_with_content(&root.0, root.build_content()).unwrap_err();
+        assert!(error.contains("site.yaml"), "{error}");
+    }
+
+    #[test]
+    fn comments_are_removed_from_rendered_pages_but_not_raw_content() {
+        let root = fixture();
+        root.put(
+            "content/writing/posts/first.md",
+            "---\ntitle: First\ndate: 2020-01-01\n---\n%%Secret introduction%%\n\nPublic %%private%% text.\n\n`%%example%%`\n",
+        );
+        root.put(
+            "content/resume.md",
+            "---\nrender: raw\n---\n%%raw content%%\n",
+        );
+
+        let files = build_fixture(&root);
+        let page = text(&files, "/writing/first/");
+        assert!(!page.contains("Secret"));
+        assert!(!page.contains("private"));
+        assert!(page.contains("<meta name=\"description\" content=\"Public text.\">"));
+        assert!(page.contains("<code>%%example%%</code>"));
+        assert_eq!(files["/resume.md"], b"%%raw content%%\n");
+
+        let post = root.put(
+            "content/writing/posts/first.md",
+            "---\ntitle: First\ndate: 2020-01-01\n---\n%%private\n",
+        );
+        let error = build_with_content(&root.0, root.build_content()).unwrap_err();
+        assert!(error.contains(&post.display().to_string()), "{error}");
+        assert!(error.contains("unclosed %% comment"), "{error}");
     }
 
     #[test]
