@@ -36,9 +36,15 @@ pub(crate) fn render_markdown(markdown: &str) -> String {
     let parsed = goldmark_code_span_opening_newlines(markdown, parsed);
     let parsed = goldmark_heading_task_markers(markdown, parsed);
     let parsed = goldmark_out_of_range_hex_entities(markdown, parsed);
-    let parsed = goldmark_single_tilde_strikethrough(markdown, parsed);
+    let linkify_index =
+        if has_linkify_candidates(markdown) || events_have_linkify_candidates(&parsed) {
+            LinkifySourceIndex::new(markdown)
+        } else {
+            LinkifySourceIndex::empty()
+        };
+    let parsed = goldmark_single_tilde_strikethrough(markdown, parsed, &linkify_index);
     let events = add_heading_ids(markdown, parsed);
-    let events = linkify(events, markdown, bare_cr_marker);
+    let events = linkify(events, markdown, bare_cr_marker, &linkify_index);
     let events = goldmark_heading_trailing_spaces(markdown, events);
     let events = goldmark_hard_break_spaces(markdown, events);
     let events = goldmark_footnotes(markdown, events);
@@ -75,25 +81,50 @@ pub(crate) fn render_markdown(markdown: &str) -> String {
     normalize_markdown_tables(rendered, &render_marker)
 }
 
+enum SourceOffsets {
+    Identity,
+    Mapped(Vec<usize>),
+}
+
+impl SourceOffsets {
+    fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Identity => index,
+            Self::Mapped(offsets) => offsets[index],
+        }
+    }
+
+    fn extend_range(&self, output: &mut Vec<usize>, range: Range<usize>) {
+        match self {
+            Self::Identity => output.extend(range),
+            Self::Mapped(offsets) => output.extend_from_slice(&offsets[range]),
+        }
+    }
+}
+
 fn goldmark_form_feed_entity_source(
     markdown: &str,
     parser_markdown: String,
-    source_offsets: Vec<usize>,
-) -> (String, Vec<usize>, char) {
+    source_offsets: SourceOffsets,
+) -> (String, SourceOffsets, char) {
     let marker = (0xe000..=0xf8ff)
         .chain(0xf0000..=0xffffd)
         .filter_map(char::from_u32)
         .find(|candidate| !markdown.contains(*candidate))
         .expect("a private-use marker must be available");
+    if !parser_markdown.contains("&#12;") {
+        return (parser_markdown, source_offsets, marker);
+    }
+
     let mut normalized = String::with_capacity(parser_markdown.len());
-    let mut normalized_offsets = vec![source_offsets[0]];
+    let mut normalized_offsets = vec![source_offsets.get(0)];
     let mut index = 0;
 
     while index < parser_markdown.len() {
         if parser_markdown[index..].starts_with("&#12;") {
             let entity_end = index + "&#12;".len();
-            let source_start = source_offsets[index];
-            let source_end = source_offsets[entity_end];
+            let source_start = source_offsets.get(index);
+            let source_end = source_offsets.get(entity_end);
             if markdown.get(source_start..source_end) == Some("&#12;") {
                 normalized.push(marker);
                 normalized_offsets.extend(
@@ -111,11 +142,15 @@ fn goldmark_form_feed_entity_source(
             .expect("index must point to a character");
         let end = index + character.len_utf8();
         normalized.push(character);
-        normalized_offsets.extend_from_slice(&source_offsets[index + 1..=end]);
+        source_offsets.extend_range(&mut normalized_offsets, index + 1..end + 1);
         index = end;
     }
 
-    (normalized, normalized_offsets, marker)
+    (
+        normalized,
+        SourceOffsets::Mapped(normalized_offsets),
+        marker,
+    )
 }
 
 fn goldmark_restore_form_feed_entity_events<'a>(
@@ -214,9 +249,9 @@ fn restore_form_feed_entity_value<'a>(value: CowStr<'a>, marker: char) -> CowStr
 fn goldmark_quoted_html_tab_source(
     markdown: &str,
     parser_markdown: String,
-    source_offsets: Vec<usize>,
+    source_offsets: SourceOffsets,
     reserved_marker: char,
-) -> (String, Vec<usize>, char) {
+) -> (String, SourceOffsets, char) {
     let marker = (0xe000..=0xf8ff)
         .chain(0xf0000..=0xffffd)
         .filter_map(char::from_u32)
@@ -226,6 +261,10 @@ fn goldmark_quoted_html_tab_source(
                 && !parser_markdown.contains(*candidate)
         })
         .expect("a private-use marker must be available");
+    if !markdown.as_bytes().contains(&b'\t') {
+        return (parser_markdown, source_offsets, marker);
+    }
+
     let mut quoted_html_tabs = HashSet::new();
     let mut source_start = 0;
     for line_with_ending in markdown.split_inclusive('\n') {
@@ -246,7 +285,7 @@ fn goldmark_quoted_html_tab_source(
     let parser_positions = parser_markdown
         .char_indices()
         .filter_map(|(position, character)| {
-            (character == '\t' && quoted_html_tabs.contains(&source_offsets[position]))
+            (character == '\t' && quoted_html_tabs.contains(&source_offsets.get(position)))
                 .then_some(position)
         })
         .collect::<HashSet<_>>();
@@ -255,12 +294,12 @@ fn goldmark_quoted_html_tab_source(
     }
 
     let mut normalized = String::with_capacity(parser_markdown.len());
-    let mut normalized_offsets = vec![source_offsets[0]];
+    let mut normalized_offsets = vec![source_offsets.get(0)];
     for (start, character) in parser_markdown.char_indices() {
         let end = start + character.len_utf8();
         if parser_positions.contains(&start) {
-            let source_start = source_offsets[start];
-            let source_end = source_offsets[end];
+            let source_start = source_offsets.get(start);
+            let source_end = source_offsets.get(end);
             normalized.push(marker);
             normalized_offsets.extend(
                 std::iter::repeat_n(source_start, marker.len_utf8().saturating_sub(1))
@@ -268,11 +307,15 @@ fn goldmark_quoted_html_tab_source(
             );
         } else {
             normalized.push(character);
-            normalized_offsets.extend_from_slice(&source_offsets[start + 1..=end]);
+            source_offsets.extend_range(&mut normalized_offsets, start + 1..end + 1);
         }
     }
 
-    (normalized, normalized_offsets, marker)
+    (
+        normalized,
+        SourceOffsets::Mapped(normalized_offsets),
+        marker,
+    )
 }
 
 fn goldmark_remove_quoted_html_tab_markers<'a>(
@@ -300,8 +343,8 @@ fn goldmark_remove_quoted_html_tab_markers<'a>(
 fn goldmark_preserve_bare_carriage_returns(
     markdown: &str,
     parser_markdown: String,
-    source_offsets: Vec<usize>,
-) -> (String, Vec<usize>, char, char) {
+    source_offsets: SourceOffsets,
+) -> (String, SourceOffsets, char, char) {
     let candidates = [
         '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}',
         '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}', '\u{3000}',
@@ -311,13 +354,20 @@ fn goldmark_preserve_bare_carriage_returns(
         .filter(|marker| !markdown.contains(*marker));
     let marker = available.next().unwrap_or('\u{f0000}');
     let leading_marker = available.next().unwrap_or('\u{f0001}');
+    let has_bare_cr = markdown
+        .match_indices('\r')
+        .any(|(position, _)| markdown.as_bytes().get(position + 1) != Some(&b'\n'));
+    if !has_bare_cr {
+        return (parser_markdown, source_offsets, marker, leading_marker);
+    }
+
     let mut normalized = String::with_capacity(parser_markdown.len());
-    let mut normalized_offsets = vec![source_offsets[0]];
+    let mut normalized_offsets = vec![source_offsets.get(0)];
 
     for (start, character) in parser_markdown.char_indices() {
         let end = start + character.len_utf8();
-        let source_start = source_offsets[start];
-        let source_end = source_offsets[end];
+        let source_start = source_offsets.get(start);
+        let source_end = source_offsets.get(end);
         let is_bare_carriage_return = character == '\r'
             && markdown.get(source_start..source_end) == Some("\r")
             && markdown.as_bytes().get(source_end) != Some(&b'\n');
@@ -343,11 +393,16 @@ fn goldmark_preserve_bare_carriage_returns(
             );
         } else {
             normalized.push(character);
-            normalized_offsets.extend_from_slice(&source_offsets[start + 1..=end]);
+            source_offsets.extend_range(&mut normalized_offsets, start + 1..end + 1);
         }
     }
 
-    (normalized, normalized_offsets, marker, leading_marker)
+    (
+        normalized,
+        SourceOffsets::Mapped(normalized_offsets),
+        marker,
+        leading_marker,
+    )
 }
 
 fn goldmark_bare_cr_is_in_blank_line(markdown: &str, position: usize) -> bool {
@@ -483,6 +538,10 @@ fn goldmark_raw_html_line_endings<'a>(
     leading_cr_marker: char,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !markdown.as_bytes().contains(&b'\r') {
+        return events;
+    }
+
     events
         .into_iter()
         .map(|(event, range)| {
@@ -545,6 +604,16 @@ fn goldmark_fenced_code_info<'a>(
     leading_cr_marker: char,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !events.iter().any(|(event, _)| {
+        matches!(
+            event,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if info.contains(bare_cr_marker) || info.contains(leading_cr_marker)
+        )
+    }) {
+        return events;
+    }
+
     events
         .into_iter()
         .map(|(event, range)| {
@@ -672,6 +741,13 @@ fn goldmark_trim_trailing_bare_cr_markers<'a>(
     marker: char,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !events
+        .iter()
+        .any(|(event, _)| matches!(event, Event::Text(text) if text.contains(marker)))
+    {
+        return events;
+    }
+
     let mut in_code_block = 0usize;
     events
         .into_iter()
@@ -732,6 +808,10 @@ fn goldmark_code_block_crlf<'a>(
     markdown: &str,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !markdown.contains("\r\n") {
+        return events;
+    }
+
     let mut in_code_block = 0usize;
     events
         .into_iter()
@@ -787,6 +867,10 @@ fn goldmark_code_span_opening_newlines<'a>(
     markdown: &str,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !markdown.as_bytes().contains(&b'`') {
+        return events;
+    }
+
     events
         .into_iter()
         .map(|(event, range)| {
@@ -1053,6 +1137,7 @@ fn goldmark_restore_single_tilde_strikethroughs<'a>(
 fn goldmark_single_tilde_strikethrough<'a>(
     markdown: &str,
     events: Vec<(Event<'a>, Range<usize>)>,
+    linkify_index: &LinkifySourceIndex,
 ) -> Vec<(Event<'a>, Range<usize>)> {
     if !markdown.as_bytes().contains(&b'~') {
         return events;
@@ -1094,20 +1179,33 @@ fn goldmark_single_tilde_strikethrough<'a>(
         }
     }
     let events = merged_events;
-    let linkify_events = goldmark_linkify_markdown_syntax(
-        goldmark_linkify_emphasis_boundaries(events.clone(), markdown),
-        markdown,
-    );
-    let linkified_url_ranges = linkify_events
-        .into_iter()
-        .filter_map(|(event, range)| match event {
-            Event::Start(Tag::Link {
-                link_type: LinkType::Autolink,
-                ..
-            }) => Some(range),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let linkified_url_ranges =
+        if has_linkify_candidates(markdown) || events_have_linkify_candidates(&events) {
+            let linkify_events = goldmark_linkify_markdown_syntax(
+                goldmark_linkify_emphasis_boundaries(events.clone(), markdown, linkify_index),
+                markdown,
+                linkify_index,
+            );
+            let mut ranges = linkify_events
+                .into_iter()
+                .filter_map(|(event, range)| match event {
+                    Event::Start(Tag::Link {
+                        link_type: LinkType::Autolink,
+                        ..
+                    }) => Some(range),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            ranges.extend(goldmark_linkify_text_url_ranges(
+                &events,
+                markdown,
+                linkify_index,
+            ));
+            merge_linkify_ranges(&mut ranges);
+            ranges
+        } else {
+            Vec::new()
+        };
 
     let mut delimiters = Vec::new();
     let mut scope = 0;
@@ -1144,10 +1242,7 @@ fn goldmark_single_tilde_strikethrough<'a>(
                     let source_offset = range.start + start;
                     let source_end = source_offset + length;
                     if length > 2
-                        || goldmark_tilde_is_in_linkify_url(text.as_ref(), start, range, markdown)
-                        || linkified_url_ranges
-                            .iter()
-                            .any(|link_range| link_range.contains(&source_offset))
+                        || linkify_range_contains(&linkified_url_ranges, source_offset)
                         || source_offset > 0
                             && markdown.as_bytes().get(source_offset - 1) == Some(&b'~')
                         || markdown.as_bytes().get(source_end) == Some(&b'~')
@@ -1431,22 +1526,53 @@ fn push_goldmark_tilde_text_event<'a>(
     }
 }
 
-fn goldmark_tilde_is_in_linkify_url(
-    text: &str,
-    tilde_offset: usize,
-    source_range: &Range<usize>,
+fn goldmark_linkify_text_url_ranges(
+    events: &[(Event<'_>, Range<usize>)],
     markdown: &str,
-) -> bool {
-    let mut search_from = 0;
-    while let Some((start, end, _, link_type)) =
-        find_link(text, search_from, source_range, markdown)
-    {
-        if link_type == LinkType::Autolink && start <= tilde_offset && tilde_offset < end {
-            return true;
+    linkify_index: &LinkifySourceIndex,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for (event, range) in events {
+        let Event::Text(text) = event else {
+            continue;
+        };
+        let Some(source_text) = markdown
+            .get(range.clone())
+            .filter(|source| *source == text.as_ref())
+        else {
+            continue;
+        };
+        let mut search_from = 0;
+        while let Some((start, end, _, link_type)) =
+            find_link(source_text, search_from, range, markdown, linkify_index)
+        {
+            if link_type == LinkType::Autolink {
+                ranges.push(range.start + start..range.start + end);
+            }
+            search_from = end.max(start + 1);
         }
-        search_from = end.max(start + 1);
     }
-    false
+    ranges
+}
+
+fn merge_linkify_ranges(ranges: &mut Vec<Range<usize>>) {
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        if let Some(previous) = merged.last_mut() {
+            if range.start <= previous.end {
+                previous.end = previous.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    *ranges = merged;
+}
+
+fn linkify_range_contains(ranges: &[Range<usize>], source_offset: usize) -> bool {
+    let index = ranges.partition_point(|range| range.start <= source_offset);
+    index > 0 && ranges[index - 1].contains(&source_offset)
 }
 
 fn goldmark_is_inline_tilde_scope_start(event: &Event<'_>) -> bool {
@@ -1839,6 +1965,10 @@ fn goldmark_heading_task_markers<'a>(
     markdown: &str,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !markdown.as_bytes().contains(&b'[') {
+        return events;
+    }
+
     let mut normalized = Vec::with_capacity(events.len());
     let mut list_item_depth = 0usize;
     let mut heading_task = None;
@@ -1949,6 +2079,10 @@ fn goldmark_out_of_range_hex_entities<'a>(
     markdown: &str,
     events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !markdown.contains("&#x") && !markdown.contains("&#X") {
+        return events;
+    }
+
     events
         .into_iter()
         .map(|(event, range)| {
@@ -2046,6 +2180,13 @@ fn add_heading_ids<'a>(
     markdown: &str,
     mut events: Vec<(Event<'a>, Range<usize>)>,
 ) -> Vec<(Event<'a>, Range<usize>)> {
+    if !events
+        .iter()
+        .any(|(event, _)| matches!(event, Event::Start(Tag::Heading { id: None, .. })))
+    {
+        return events;
+    }
+
     let mut used_ids = HashSet::new();
 
     for (event, source_range) in &mut events {
@@ -2141,6 +2282,13 @@ fn mark_markdown_attribute_events<'a>(
     url_marker: &str,
     title_marker: &str,
 ) -> Vec<Event<'a>> {
+    if !events
+        .iter()
+        .any(|event| matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })))
+    {
+        return events;
+    }
+
     events
         .into_iter()
         .map(|event| match event {
@@ -2184,6 +2332,10 @@ fn normalize_markdown_attribute_values(
     url_marker: &str,
     title_marker: &str,
 ) -> String {
+    if !html.contains(url_marker) && !html.contains(title_marker) {
+        return html;
+    }
+
     let html = normalize_marked_attribute(html, url_marker, &["href=\"", "src=\""], |value| {
         normalize_goldmark_url_attribute(value)
     });
@@ -2271,6 +2423,10 @@ fn normalize_goldmark_title_attribute(value: &str) -> String {
 }
 
 fn normalize_markdown_images(mut html: String, marker: &str, image_break_marker: &str) -> String {
+    if !html.contains(marker) {
+        return html;
+    }
+
     let start_marker = format!("{marker}image-start-->");
     let end_marker = format!("{marker}image-end-->");
     let mut offset = 0;
@@ -2368,6 +2524,10 @@ fn mark_table_renderer_event<'a>(
 }
 
 fn normalize_markdown_task_markers(mut html: String, marker: &str) -> String {
+    if !html.contains(marker) {
+        return html;
+    }
+
     for (state, replacement) in [
         (
             "checked",
@@ -2393,6 +2553,10 @@ fn normalize_markdown_task_markers(mut html: String, marker: &str) -> String {
 }
 
 fn normalize_markdown_breaks(mut html: String, marker: &str) -> String {
+    if !html.contains(marker) {
+        return html;
+    }
+
     let start_marker = format!("{marker}break-start-->");
     let end_marker = format!("{marker}break-end-->");
     let mut offset = 0;
@@ -2419,12 +2583,27 @@ fn mark_raw_thematic_breaks(html: &str, marker: &str) -> String {
 
 fn normalize_markdown_rules(html: String, marker: &str) -> String {
     let raw_rule_marker = format!("<hr data-go-blog-raw-rule=\"{marker}\">");
-    html.replace("<hr />", "<hr>")
-        .replace(&raw_rule_marker, "<hr />")
+    let html = if html.contains("<hr />") {
+        html.replace("<hr />", "<hr>")
+    } else {
+        html
+    };
+    if html.contains(&raw_rule_marker) {
+        html.replace(&raw_rule_marker, "<hr />")
+    } else {
+        html
+    }
 }
 
 // Goldmark accepts table shapes that pulldown-cmark rejects or reads differently.
-fn goldmark_table_parser_source(markdown: &str) -> (String, Vec<usize>) {
+fn goldmark_table_parser_source(markdown: &str) -> (String, SourceOffsets) {
+    if !markdown
+        .bytes()
+        .any(|byte| matches!(byte, b'|' | b':' | b'[' | b'\r' | b'\t'))
+    {
+        return (markdown.to_owned(), SourceOffsets::Identity);
+    }
+
     let lines = markdown
         .split_inclusive('\n')
         .scan(0, |offset, line| {
@@ -2434,7 +2613,7 @@ fn goldmark_table_parser_source(markdown: &str) -> (String, Vec<usize>) {
         })
         .collect::<Vec<_>>();
     if lines.is_empty() {
-        return (markdown.to_owned(), vec![0]);
+        return (markdown.to_owned(), SourceOffsets::Identity);
     }
 
     let task_source_insertions = goldmark_task_source_insertions(&lines);
@@ -2771,7 +2950,7 @@ fn goldmark_table_parser_source(markdown: &str) -> (String, Vec<usize>) {
         );
     }
 
-    (parser_markdown, source_offsets)
+    (parser_markdown, SourceOffsets::Mapped(source_offsets))
 }
 
 fn push_goldmark_table_delimiter_line(
@@ -3371,11 +3550,15 @@ fn push_mapped_replacement(
     }
 }
 
-fn map_source_range(range: Range<usize>, source_offsets: &[usize]) -> Range<usize> {
-    source_offsets[range.start]..source_offsets[range.end]
+fn map_source_range(range: Range<usize>, source_offsets: &SourceOffsets) -> Range<usize> {
+    source_offsets.get(range.start)..source_offsets.get(range.end)
 }
 
 fn normalize_markdown_tables(mut html: String, marker: &str) -> String {
+    if !html.contains(marker) {
+        return html;
+    }
+
     let start_marker = format!("{marker}start-->");
     let end_marker = format!("{marker}end-->");
     let mut offset = 0;
@@ -3513,19 +3696,30 @@ fn linkify<'a>(
     events: Vec<(Event<'a>, Range<usize>)>,
     markdown: &str,
     bare_cr_marker: char,
+    linkify_index: &LinkifySourceIndex,
 ) -> Vec<(Event<'a>, Range<usize>)> {
-    let events = events
-        .into_iter()
-        .map(|(event, range)| match event {
-            Event::Text(text) if text.contains(bare_cr_marker) => (
-                Event::Text(CowStr::from(text.replace(bare_cr_marker, "\r"))),
-                range,
-            ),
-            event => (event, range),
-        })
-        .collect();
-    let events = goldmark_linkify_emphasis_boundaries(events, markdown);
-    let events = goldmark_linkify_markdown_syntax(events, markdown);
+    let has_bare_cr_marker = events
+        .iter()
+        .any(|(event, _)| matches!(event, Event::Text(text) if text.contains(bare_cr_marker)));
+    let events = if has_bare_cr_marker {
+        events
+            .into_iter()
+            .map(|(event, range)| match event {
+                Event::Text(text) if text.contains(bare_cr_marker) => (
+                    Event::Text(CowStr::from(text.replace(bare_cr_marker, "\r"))),
+                    range,
+                ),
+                event => (event, range),
+            })
+            .collect()
+    } else {
+        events
+    };
+    if !has_linkify_candidates(markdown) && !events_have_linkify_candidates(&events) {
+        return merge_adjacent_text_events(events);
+    }
+    let events = goldmark_linkify_emphasis_boundaries(events, markdown, linkify_index);
+    let events = goldmark_linkify_markdown_syntax(events, markdown, linkify_index);
     let events = merge_adjacent_text_events(events);
     let mut linked = Vec::with_capacity(events.len());
     let mut link_depth = 0usize;
@@ -3559,7 +3753,7 @@ fn linkify<'a>(
                 linked.push((event, range));
             }
             Event::Text(text) if link_depth == 0 && image_depth == 0 && code_block_depth == 0 => {
-                let pieces = linkify_text(text.as_ref(), &range, markdown);
+                let pieces = linkify_text(text.as_ref(), &range, markdown, linkify_index);
                 linked.extend(pieces.into_iter().map(|event| (event, range.clone())));
             }
             _ => linked.push((event, range)),
@@ -3573,6 +3767,7 @@ fn linkify<'a>(
 fn goldmark_linkify_emphasis_boundaries<'a>(
     events: Vec<(Event<'a>, Range<usize>)>,
     markdown: &str,
+    linkify_index: &LinkifySourceIndex,
 ) -> Vec<(Event<'a>, Range<usize>)> {
     let mut normalized = Vec::with_capacity(events.len());
     let mut link_depth = 0usize;
@@ -3582,7 +3777,7 @@ fn goldmark_linkify_emphasis_boundaries<'a>(
     while index < events.len() {
         if link_depth == 0 && image_depth == 0 {
             if let Some((emphasis_end, source_start, source_end, destination, link_type)) =
-                goldmark_emphasis_link(&events, index, markdown)
+                goldmark_emphasis_link(&events, index, markdown, linkify_index)
             {
                 let prefix_range = source_start - 1..source_start;
                 normalized.push((Event::Text(CowStr::from("_")), prefix_range));
@@ -3659,6 +3854,7 @@ fn goldmark_linkify_emphasis_boundaries<'a>(
 fn goldmark_linkify_markdown_syntax<'a>(
     mut events: Vec<(Event<'a>, Range<usize>)>,
     markdown: &str,
+    linkify_index: &LinkifySourceIndex,
 ) -> Vec<(Event<'a>, Range<usize>)> {
     let mut linked = Vec::with_capacity(events.len());
     let mut link_depth = 0usize;
@@ -3674,18 +3870,15 @@ fn goldmark_linkify_markdown_syntax<'a>(
                     let mut search_from = 0;
                     let mut transformed = false;
                     while let Some((start, _, _, _)) =
-                        find_link(source_text, search_from, &range, markdown)
+                        find_link(source_text, search_from, &range, markdown, linkify_index)
                     {
                         let source_start = range.start + start;
-                        let source_tail = &markdown[source_start..];
-                        let source_tail_range = source_start..markdown.len();
-                        let Some((0, end, destination, link_type)) =
-                            find_link(source_tail, 0, &source_tail_range, markdown)
+                        let Some((source_end, destination, link_type)) =
+                            linkify_link_at_source_start(markdown, source_start, linkify_index)
                         else {
                             search_from = start + 1;
                             continue;
                         };
-                        let source_end = source_start + end;
                         if source_end > range.end {
                             if let Some((next_index, suffix)) = goldmark_linkify_source_span_end(
                                 &events, index, source_end, markdown,
@@ -3739,7 +3932,11 @@ fn goldmark_linkify_markdown_syntax<'a>(
                                 break;
                             }
                         }
-                        search_from = start + 1;
+                        search_from = if source_end <= range.end {
+                            source_end - range.start
+                        } else {
+                            start + 1
+                        };
                     }
                     if transformed {
                         continue;
@@ -4010,6 +4207,7 @@ fn goldmark_emphasis_link(
     events: &[(Event<'_>, Range<usize>)],
     start: usize,
     markdown: &str,
+    linkify_index: &LinkifySourceIndex,
 ) -> Option<(usize, usize, usize, String, LinkType)> {
     let (Event::Start(Tag::Emphasis), emphasis_range) = events.get(start)? else {
         return None;
@@ -4038,9 +4236,9 @@ fn goldmark_emphasis_link(
         return None;
     }
 
-    let (link_start, source_end, destination, link_type) =
-        find_link(markdown, source_start, &(0..markdown.len()), markdown)?;
-    (link_start == source_start && source_end > closing_range.end).then_some((
+    let (source_end, destination, link_type) =
+        linkify_link_at_source_start(markdown, source_start, linkify_index)?;
+    (source_end > closing_range.end).then_some((
         emphasis_end,
         source_start,
         source_end,
@@ -4074,14 +4272,24 @@ fn merge_adjacent_text_events<'a>(
     merged
 }
 
-fn linkify_text<'a>(text: &str, source_range: &Range<usize>, markdown: &str) -> Vec<Event<'a>> {
+fn linkify_text<'a>(
+    text: &str,
+    source_range: &Range<usize>,
+    markdown: &str,
+    linkify_index: &LinkifySourceIndex,
+) -> Vec<Event<'a>> {
+    let source_text = markdown.get(source_range.clone());
+    if !has_linkify_candidates(text) && !source_text.is_some_and(has_linkify_candidates) {
+        return vec![Event::Text(CowStr::from(text.to_owned()))];
+    }
+
     let mut events = Vec::new();
     let mut cursor = 0;
 
-    if let Some(source_text) = markdown.get(source_range.clone()) {
+    if let Some(source_text) = source_text {
         if source_text.len() != text.len() {
             if let Some((start, end, destination, link_type)) =
-                find_link(source_text, 0, source_range, markdown)
+                find_link(source_text, 0, source_range, markdown, linkify_index)
             {
                 let source_prefix = &source_text[..start];
                 let source_suffix = &source_text[end..];
@@ -4124,7 +4332,12 @@ fn linkify_text<'a>(text: &str, source_range: &Range<usize>, markdown: &str) -> 
                     }
                     if text_end < text.len() {
                         let suffix_range = source_range.start + end..source_range.end;
-                        events.extend(linkify_text(&text[text_end..], &suffix_range, markdown));
+                        events.extend(linkify_text(
+                            &text[text_end..],
+                            &suffix_range,
+                            markdown,
+                            linkify_index,
+                        ));
                     }
                     return events;
                 }
@@ -4133,7 +4346,7 @@ fn linkify_text<'a>(text: &str, source_range: &Range<usize>, markdown: &str) -> 
     }
 
     while let Some((start, end, destination, link_type)) =
-        find_link(text, cursor, source_range, markdown)
+        find_link(text, cursor, source_range, markdown, linkify_index)
     {
         if start > cursor {
             events.push(Event::Text(CowStr::from(text[cursor..start].to_owned())));
@@ -4192,13 +4405,255 @@ fn has_linkify_url_prefix(text: &str) -> bool {
         .any(|prefix| text.contains(prefix))
 }
 
+fn has_linkify_candidates(text: &str) -> bool {
+    has_linkify_url_prefix(text) || text.contains('@')
+}
+
+fn has_linkify_url_prefix_at(bytes: &[u8], index: usize) -> bool {
+    bytes[index..].starts_with(b"https://")
+        || bytes[index..].starts_with(b"http://")
+        || bytes[index..].starts_with(b"ftp://")
+        || bytes[index..].starts_with(b"www.")
+}
+
+fn events_have_linkify_candidates(events: &[(Event<'_>, Range<usize>)]) -> bool {
+    let prefixes = [b"https://".as_slice(), b"http://", b"ftp://", b"www."];
+    let mut suffix = [0; 7];
+    let mut suffix_len = 0;
+
+    for (event, _) in events {
+        let Event::Text(text) = event else {
+            suffix_len = 0;
+            continue;
+        };
+        if has_linkify_candidates(text) {
+            return true;
+        }
+        let bytes = text.as_bytes();
+        for prefix in prefixes {
+            for split in 1..prefix.len().min(suffix_len + 1) {
+                if suffix[suffix_len - split..suffix_len] == prefix[..split]
+                    && bytes.starts_with(&prefix[split..])
+                {
+                    return true;
+                }
+            }
+        }
+        if bytes.len() >= suffix.len() {
+            suffix.copy_from_slice(&bytes[bytes.len() - 7..]);
+            suffix_len = suffix.len();
+        } else {
+            let excess = suffix_len
+                .saturating_add(bytes.len())
+                .saturating_sub(suffix.len());
+            suffix.copy_within(excess..suffix_len, 0);
+            suffix_len -= excess;
+            suffix[suffix_len..suffix_len + bytes.len()].copy_from_slice(bytes);
+            suffix_len += bytes.len();
+        }
+    }
+    false
+}
+
+struct LinkifySourceIndex {
+    unmatched_brackets: Vec<bool>,
+}
+
+impl LinkifySourceIndex {
+    fn empty() -> Self {
+        Self {
+            unmatched_brackets: Vec::new(),
+        }
+    }
+
+    fn new(markdown: &str) -> Self {
+        let bytes = markdown.as_bytes();
+        if !bytes.contains(&b'[') {
+            return Self::empty();
+        }
+
+        let mut unmatched_brackets = vec![false; markdown.len() + 1];
+        let mut paragraph_start = 0;
+        loop {
+            let paragraph_end = markdown[paragraph_start..]
+                .find("\n\n")
+                .map_or(markdown.len(), |offset| paragraph_start + offset);
+            Self::index_paragraph(
+                &markdown[paragraph_start..paragraph_end],
+                paragraph_start,
+                &mut unmatched_brackets,
+            );
+            if paragraph_end == markdown.len() {
+                break;
+            }
+            unmatched_brackets[paragraph_end + 1] = unmatched_brackets[paragraph_end];
+            paragraph_start = paragraph_end + 2;
+            unmatched_brackets[paragraph_start] = false;
+        }
+
+        for (source_end, state) in unmatched_brackets
+            .iter_mut()
+            .enumerate()
+            .take(markdown.len())
+        {
+            if !markdown.is_char_boundary(source_end) {
+                *state = false;
+            }
+        }
+
+        Self { unmatched_brackets }
+    }
+
+    fn has_unmatched_bracket(&self, source_end: usize) -> bool {
+        self.unmatched_brackets
+            .get(source_end)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn index_paragraph(source_text: &str, source_start: usize, states: &mut [bool]) {
+        let source = source_text.as_bytes();
+        let mut runs = Vec::<(usize, usize, bool)>::new();
+        let mut offset = 0;
+        let mut backslash_run = 0usize;
+        while offset < source.len() {
+            if source[offset] == b'`' {
+                let start = offset;
+                while offset < source.len() && source[offset] == b'`' {
+                    offset += 1;
+                }
+                runs.push((start, offset, !backslash_run.is_multiple_of(2)));
+                backslash_run = 0;
+            } else {
+                if source[offset] == b'\\' {
+                    backslash_run = backslash_run.saturating_add(1);
+                } else {
+                    backslash_run = 0;
+                }
+                offset += 1;
+            }
+        }
+
+        let mut next_run_by_length = HashMap::<usize, usize>::new();
+        let mut matching_ends = HashMap::<usize, usize>::new();
+        for &(start, end, escaped) in runs.iter().rev() {
+            let length = end - start;
+            if escaped {
+                if length > 1 {
+                    if let Some(&matching_end) = next_run_by_length.get(&(length - 1)) {
+                        matching_ends.insert(start + 1, matching_end);
+                    }
+                }
+                continue;
+            }
+            if let Some(&matching_end) = next_run_by_length.get(&length) {
+                matching_ends.insert(start, matching_end);
+            }
+            next_run_by_length.insert(length, end);
+        }
+
+        let mut depth = 0usize;
+        let mut offset = 0;
+        let mut backslash_run = 0usize;
+        while offset < source.len() {
+            let absolute = source_start + offset;
+            let byte = source[offset];
+            let state = depth > 0;
+
+            if byte == b'`' && backslash_run.is_multiple_of(2) {
+                let mut run_end = offset + 1;
+                while run_end < source.len() && source[run_end] == b'`' {
+                    run_end += 1;
+                }
+                let span_end = matching_ends.get(&offset).copied().unwrap_or(run_end);
+                states[absolute..=source_start + span_end].fill(state);
+                offset = span_end;
+                backslash_run = 0;
+                continue;
+            }
+
+            let has_url_prefix = source[offset..].starts_with(b"https://")
+                || source[offset..].starts_with(b"http://")
+                || source[offset..].starts_with(b"ftp://")
+                || source[offset..].starts_with(b"www.");
+            let is_linkify_boundary = offset == 0
+                || matches!(
+                    source[offset - 1],
+                    b'\n' | b' ' | b'`' | b'*' | b'_' | b'~' | b'(' | b'>'
+                );
+            if has_url_prefix && is_linkify_boundary {
+                if let Some((end, _)) = url_end(source_text, offset) {
+                    states[absolute..=source_start + end].fill(state);
+                    offset = end;
+                    backslash_run = 0;
+                    continue;
+                }
+            }
+
+            states[absolute] = state;
+            let escaped = !backslash_run.is_multiple_of(2);
+            if !escaped {
+                match byte {
+                    b'[' => depth += 1,
+                    b']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            states[absolute + 1] = depth > 0;
+            if byte == b'\\' {
+                backslash_run = backslash_run.saturating_add(1);
+            } else {
+                backslash_run = 0;
+            }
+            offset += 1;
+        }
+        states[source_start + source.len()] = depth > 0;
+    }
+}
+
+fn linkify_link_at_source_start(
+    markdown: &str,
+    source_start: usize,
+    linkify_index: &LinkifySourceIndex,
+) -> Option<(usize, String, LinkType)> {
+    let source_range = source_start..markdown.len();
+    let bytes = markdown.as_bytes();
+    let url = has_linkify_url_prefix_at(bytes, source_start)
+        .then(|| url_end(markdown, source_start))
+        .flatten();
+    let email = if url.is_none() {
+        email_end(markdown, source_start)
+    } else {
+        None
+    };
+    if url.is_none() && email.is_none()
+        || linkify_source_boundary_is_blocked(markdown, &source_range, 0, linkify_index)
+    {
+        return None;
+    }
+    if let Some((end, is_www)) = url {
+        let display = &markdown[source_start..end];
+        let destination = if is_www {
+            format!("http://{display}")
+        } else {
+            display.to_owned()
+        };
+        return Some((end, destination, LinkType::Autolink));
+    }
+    email.map(|end| (end, markdown[source_start..end].to_owned(), LinkType::Email))
+}
+
 fn find_link(
     text: &str,
     from: usize,
     source_range: &Range<usize>,
     markdown: &str,
+    linkify_index: &LinkifySourceIndex,
 ) -> Option<(usize, usize, String, LinkType)> {
     let bytes = text.as_bytes();
+    let mut email_local_runs = EmailLocalRunCache::default();
+    let mut cached_email_domain = None;
+
     let mut index = from;
     while index < bytes.len() {
         if !text.is_char_boundary(index) {
@@ -4210,22 +4665,30 @@ fn find_link(
                 bytes[index - 1],
                 b'\n' | b' ' | b'`' | b'*' | b'_' | b'~' | b'('
             );
-        if at_linkify_trigger && !linkify_source_boundary_is_blocked(markdown, source_range, index)
-        {
-            if let Some((end, is_www)) = url_end(text, index) {
-                let display = &text[index..end];
-                let destination = if is_www {
-                    format!("http://{display}")
-                } else {
-                    display.to_owned()
-                };
-                if source_matches_link(markdown, source_range, index, &text[index..end]) {
-                    return Some((index, end, destination, LinkType::Autolink));
+        if at_linkify_trigger {
+            let url = has_linkify_url_prefix_at(bytes, index)
+                .then(|| url_end(text, index))
+                .flatten();
+            let local_end = email_local_runs.end(bytes, index);
+            let email = email_end_with_local_end(text, index, local_end, &mut cached_email_domain);
+            if (url.is_some() || email.is_some())
+                && !linkify_source_boundary_is_blocked(markdown, source_range, index, linkify_index)
+            {
+                if let Some((end, is_www)) = url {
+                    let display = &text[index..end];
+                    let destination = if is_www {
+                        format!("http://{display}")
+                    } else {
+                        display.to_owned()
+                    };
+                    if source_matches_link(markdown, source_range, index, display) {
+                        return Some((index, end, destination, LinkType::Autolink));
+                    }
                 }
-            }
-            if let Some(end) = email_end(text, index) {
-                if source_matches_link(markdown, source_range, index, &text[index..end]) {
-                    return Some((index, end, text[index..end].to_owned(), LinkType::Email));
+                if let Some(end) = email {
+                    if source_matches_link(markdown, source_range, index, &text[index..end]) {
+                        return Some((index, end, text[index..end].to_owned(), LinkType::Email));
+                    }
                 }
             }
         }
@@ -4238,6 +4701,7 @@ fn linkify_source_boundary_is_blocked(
     markdown: &str,
     source_range: &Range<usize>,
     text_start: usize,
+    linkify_index: &LinkifySourceIndex,
 ) -> bool {
     let Some(source_start) = source_range.start.checked_add(text_start) else {
         return false;
@@ -4250,7 +4714,7 @@ fn linkify_source_boundary_is_blocked(
     if prefix.ends_with(']') && !goldmark_task_checkbox_boundary(prefix) {
         return true;
     }
-    if prefix.ends_with("&amp;") || has_unmatched_linkify_bracket(markdown, source_start) {
+    if prefix.ends_with("&amp;") || linkify_index.has_unmatched_bracket(source_start) {
         return true;
     }
 
@@ -4291,7 +4755,8 @@ fn goldmark_task_checkbox_boundary(prefix: &str) -> bool {
     })
 }
 
-fn has_unmatched_linkify_bracket(markdown: &str, source_end: usize) -> bool {
+#[cfg(test)]
+fn has_unmatched_linkify_bracket_slow(markdown: &str, source_end: usize) -> bool {
     let Some(prefix) = markdown.get(..source_end) else {
         return false;
     };
@@ -4428,6 +4893,67 @@ fn email_end(text: &str, start: usize) -> Option<usize> {
         return None;
     }
     Some(trim_link_punctuation(bytes, start, end))
+}
+
+#[derive(Default)]
+struct EmailLocalRunCache {
+    last_run: Option<Range<usize>>,
+}
+
+impl EmailLocalRunCache {
+    fn end(&mut self, bytes: &[u8], start: usize) -> usize {
+        if let Some(run) = &self.last_run {
+            if run.contains(&start) {
+                return run.end;
+            }
+        }
+
+        let mut end = start;
+        while end < bytes.len() && is_email_local_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start {
+            self.last_run = Some(start..end);
+        }
+        end
+    }
+}
+
+fn email_end_with_local_end(
+    text: &str,
+    start: usize,
+    local_end: usize,
+    cached_domain: &mut Option<(usize, Option<usize>)>,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if start >= bytes.len() || is_ascii_punctuation(bytes[start]) {
+        return None;
+    }
+    if local_end == start || bytes.get(local_end) != Some(&b'@') {
+        return None;
+    }
+
+    let domain_end = match *cached_domain {
+        Some((cached_at, domain_end)) if cached_at == local_end => domain_end,
+        _ => {
+            let domain_end = email_domain_end_for_at(bytes, local_end);
+            *cached_domain = Some((local_end, domain_end));
+            domain_end
+        }
+    }?;
+    Some(trim_link_punctuation(bytes, start, domain_end))
+}
+
+fn email_domain_end_for_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let end = email_domain_end(bytes, at + 1)?;
+    if !bytes[at..end.saturating_sub(1)].contains(&b'.')
+        || bytes
+            .get(end)
+            .is_some_and(|byte| matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(end)
 }
 
 fn email_domain_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -4899,9 +5425,169 @@ fn goldmark_footnote_backlink_index(
 #[cfg(test)]
 mod tests {
     use super::render_markdown;
+    use super::{
+        email_end, find_link, goldmark_linkify_text_url_ranges, has_linkify_url_prefix,
+        has_linkify_url_prefix_at, has_unmatched_linkify_bracket_slow, linkify_range_contains,
+        linkify_source_boundary_is_blocked, source_matches_link, url_end, LinkifySourceIndex,
+    };
+    use super::{CowStr, Event, LinkType};
     use crate::content::read_article;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    fn find_link_reference(
+        text: &str,
+        from: usize,
+        source_range: &std::ops::Range<usize>,
+        markdown: &str,
+        linkify_index: &LinkifySourceIndex,
+    ) -> Option<(usize, usize, String, LinkType)> {
+        let bytes = text.as_bytes();
+        let has_url_candidate = has_linkify_url_prefix(text);
+        let has_email_candidate = bytes.contains(&b'@');
+        if !has_url_candidate && !has_email_candidate {
+            return None;
+        }
+
+        let mut index = from;
+        while index < bytes.len() {
+            if !text.is_char_boundary(index) {
+                index += 1;
+                continue;
+            }
+            let at_linkify_trigger = index == 0
+                || matches!(
+                    bytes[index - 1],
+                    b'\n' | b' ' | b'`' | b'*' | b'_' | b'~' | b'('
+                );
+            if at_linkify_trigger {
+                let url = (has_url_candidate && has_linkify_url_prefix_at(bytes, index))
+                    .then(|| url_end(text, index))
+                    .flatten();
+                let email = has_email_candidate
+                    .then(|| email_end(text, index))
+                    .flatten();
+                if (url.is_some() || email.is_some())
+                    && !linkify_source_boundary_is_blocked(
+                        markdown,
+                        source_range,
+                        index,
+                        linkify_index,
+                    )
+                {
+                    if let Some((end, is_www)) = url {
+                        let display = &text[index..end];
+                        let destination = if is_www {
+                            format!("http://{display}")
+                        } else {
+                            display.to_owned()
+                        };
+                        if source_matches_link(markdown, source_range, index, display) {
+                            return Some((index, end, destination, LinkType::Autolink));
+                        }
+                    }
+                    if let Some(end) = email {
+                        if source_matches_link(markdown, source_range, index, &text[index..end]) {
+                            return Some((
+                                index,
+                                end,
+                                text[index..end].to_owned(),
+                                LinkType::Email,
+                            ));
+                        }
+                    }
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    #[test]
+    fn find_link_matches_reference_for_randomized_text() {
+        let fragments = [
+            "a",
+            "b",
+            "_",
+            ".",
+            "@",
+            "example",
+            "com",
+            " ",
+            "[",
+            "]",
+            "(",
+            ")",
+            "\n",
+            "`",
+            "é",
+            "!",
+            "-",
+            "&amp;",
+            "https://x.y",
+            "www.x.y",
+        ];
+        let mut state = 0x6a09_e667_f3bc_c909u64;
+        for _ in 0..256 {
+            let mut markdown = String::new();
+            for _ in 0..32 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                markdown.push_str(fragments[state as usize % fragments.len()]);
+            }
+            let source_range = 0..markdown.len();
+            let index = LinkifySourceIndex::new(&markdown);
+            for from in 0..=markdown.len() {
+                assert_eq!(
+                    find_link(&markdown, from, &source_range, &markdown, &index),
+                    find_link_reference(&markdown, from, &source_range, &markdown, &index),
+                    "{markdown:?} from {from}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_link_matches_reference_for_adversarial_email_runs() {
+        for (repeat, suffix) in [
+            (1_024, "a@example.com"),
+            (1_024, "a@example"),
+            (1_024, "a@example.com-"),
+        ] {
+            let markdown = format!("[{}{}", "a_".repeat(repeat), suffix);
+            let source_range = 0..markdown.len();
+            let index = LinkifySourceIndex::new(&markdown);
+            assert_eq!(
+                find_link(&markdown, 0, &source_range, &markdown, &index),
+                find_link_reference(&markdown, 0, &source_range, &markdown, &index),
+                "{suffix:?}"
+            );
+        }
+
+        let mut markdown = format!("{}@invalid ", "a".repeat(64 * 1_024));
+        for address in 0..64 {
+            if address > 0 {
+                markdown.push(' ');
+            }
+            markdown.push_str(&format!("user{address}@example.com"));
+        }
+        let source_range = 0..markdown.len();
+        let index = LinkifySourceIndex::new(&markdown);
+        let mut from = 0;
+        let mut found = 0;
+        while let Some(actual) = find_link(&markdown, from, &source_range, &markdown, &index) {
+            assert_eq!(
+                Some(actual.clone()),
+                find_link_reference(&markdown, from, &source_range, &markdown, &index),
+                "from {from}"
+            );
+            assert_eq!(actual.3, LinkType::Email);
+            from = actual.1.max(actual.0 + 1);
+            found += 1;
+        }
+        assert_eq!(found, 64);
+    }
 
     #[test]
     fn code_span_newlines_match_goldmark_oracle() {
@@ -6005,6 +6691,137 @@ Visit https://github.com/sunday's
         let rendered = render_markdown("Contact me@example.com or visit ftp://example.net.\n");
         assert!(rendered.contains(r#"<a href="mailto:me@example.com">me@example.com</a>"#));
         assert!(rendered.contains(r#"<a href="ftp://example.net">ftp://example.net</a>."#));
+    }
+
+    #[test]
+    fn linkify_bracket_index_matches_reference_scan() {
+        let inputs = [
+            "[label] https://example.com\n",
+            "[unfinished https://example.com\n\nhttps://next.example\n",
+            "`[code]` https://example.com\n",
+            "\\`[escaped] https://example.com\n",
+            "``[code]` [still open]`` https://example.com\n",
+            "https://example.com/[path] [label]\n",
+            "- [x] https://example.com\n",
+            "[url](https://example.com/a[b]) https://next.example\n",
+            "[one\n\n[two] https://example.com\n",
+            "日本語 [x] https://example.com\n",
+            "\\\\[escaped opener] and [open https://example.com\n",
+            "> [before] https://example.com/[path] [after\n",
+            "[before]>https://example.com/[path] [after\n",
+            "[https://localhost/[path] https://example.com/next\n",
+            "[one `two] https://example.com/next\n",
+            "[one \\\\``two] https://example.com/next\n",
+            "\r\n[crlf] https://example.com\r\n\r\n[open https://next.example\n",
+            "[one\n\n\n[two] https://example.com\n",
+        ];
+        for markdown in inputs {
+            let index = LinkifySourceIndex::new(markdown);
+            for source_end in 0..=markdown.len() {
+                assert_eq!(
+                    index.has_unmatched_bracket(source_end),
+                    has_unmatched_linkify_bracket_slow(markdown, source_end),
+                    "{markdown:?} at {source_end}"
+                );
+            }
+        }
+
+        let alphabet = *b"[]\\`x";
+        for length in 0usize..=5 {
+            for mut encoded in 0..alphabet.len().pow(length as u32) {
+                let mut bytes = vec![b'x'; length];
+                for byte in &mut bytes {
+                    *byte = alphabet[encoded % alphabet.len()];
+                    encoded /= alphabet.len();
+                }
+                let markdown = String::from_utf8(bytes).unwrap();
+                let index = LinkifySourceIndex::new(&markdown);
+                for source_end in 0..=markdown.len() {
+                    assert_eq!(
+                        index.has_unmatched_bracket(source_end),
+                        has_unmatched_linkify_bracket_slow(&markdown, source_end),
+                        "{markdown:?} at {source_end}"
+                    );
+                }
+            }
+        }
+
+        let fragments = [
+            "[",
+            "]",
+            "\\",
+            "\\\\",
+            "`",
+            "x",
+            " ",
+            "\n",
+            ">",
+            "https://x.y/[a]",
+            "www.x.y/[b]",
+            "(",
+            ")",
+        ];
+        let mut state = 0x6a09_e667_f3bc_c909u64;
+        for _ in 0..512 {
+            let mut markdown = String::new();
+            for _ in 0..20 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                markdown.push_str(fragments[state as usize % fragments.len()]);
+            }
+            let index = LinkifySourceIndex::new(&markdown);
+            for source_end in 0..=markdown.len() {
+                assert_eq!(
+                    index.has_unmatched_bracket(source_end),
+                    has_unmatched_linkify_bracket_slow(&markdown, source_end),
+                    "{markdown:?} at {source_end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linkify_tilde_url_ranges_match_pointwise_reference() {
+        for markdown in [
+            "https://x.y/a/~b and www.x.y/~c",
+            "[open https://x.y/~a `code]` ftp://x.y/~b",
+            "https://x.y/[a/~b] https://x.y/~c",
+            "text > https://x.y/~a [label] http://x.y/~b",
+            "\\\\~https://x.y/~a `https://x.y/~b` https://x.y/~c",
+        ] {
+            let range = 0..markdown.len();
+            let events = vec![(
+                Event::Text(CowStr::from(markdown.to_owned())),
+                range.clone(),
+            )];
+            let index = LinkifySourceIndex::new(markdown);
+            let url_ranges = goldmark_linkify_text_url_ranges(&events, markdown, &index);
+            for (source_offset, byte) in markdown.bytes().enumerate() {
+                if byte != b'~' {
+                    continue;
+                }
+                let mut search_from = 0;
+                let mut expected = false;
+                while let Some((start, end, _, link_type)) =
+                    find_link(markdown, search_from, &range, markdown, &index)
+                {
+                    if link_type == LinkType::Autolink
+                        && start <= source_offset
+                        && source_offset < end
+                    {
+                        expected = true;
+                        break;
+                    }
+                    search_from = end.max(start + 1);
+                }
+                assert_eq!(
+                    linkify_range_contains(&url_ranges, source_offset),
+                    expected,
+                    "{markdown:?} at {source_offset}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ use chrono::NaiveDate;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A limited evaluator for the Go template syntax that this project uses.
 ///
@@ -11,6 +12,8 @@ pub struct Template {
     root_name: String,
     root: Vec<Node>,
     definitions: HashMap<String, Vec<Node>>,
+    validation: Result<(), String>,
+    output_capacity: usize,
 }
 
 impl Template {
@@ -40,32 +43,52 @@ impl Template {
         let mut definitions = HashMap::new();
         let root = extract_definitions(nodes, &mut definitions)?;
         definitions.insert(root_name.clone(), root.clone());
+        let output_capacity = definitions
+            .values()
+            .map(|nodes| static_text_size(nodes))
+            .fold(0usize, usize::saturating_add);
+        let mut validation_context = HtmlContext::default();
+        let validation = validate_context_nodes(
+            &root,
+            &definitions,
+            &mut validation_context,
+            &mut vec![root_name.clone()],
+            0,
+        );
         Ok(Self {
             root_name,
             root,
             definitions,
+            validation,
+            output_capacity,
         })
     }
 
     /// Render this template with a page as its root data.
     pub fn render(&self, page: &Page) -> Result<String, String> {
-        let root = page_value(page);
-        let mut env = Env::new(root);
-        let mut validation_context = HtmlContext::default();
-        validate_context_nodes(
-            &self.root,
-            &self.definitions,
-            &mut validation_context,
-            &mut vec![self.root_name.clone()],
-            0,
-        )?;
+        self.validation.clone()?;
+        let root = Arc::new(page_value(page));
+        let mut env = Env::new(root.clone());
         let mut context = HtmlContext::default();
-        let mut output = String::new();
+        let book_body_capacity = if page.kind == "books" {
+            page.book_years
+                .iter()
+                .flat_map(|year| &year.books)
+                .map(|book| book.body.len())
+                .fold(0usize, usize::saturating_add)
+        } else {
+            0
+        };
+        let mut output = String::with_capacity(
+            self.output_capacity
+                .saturating_add(page.article.body.len())
+                .saturating_add(book_body_capacity),
+        );
         let mut depth = 0;
         self.render_named(
             &self.root_name,
             &self.root,
-            env.root.clone(),
+            root,
             &mut env,
             &mut context,
             &mut output,
@@ -85,7 +108,7 @@ impl Template {
         &self,
         name: &str,
         nodes: &[Node],
-        data: Value,
+        data: Arc<Value>,
         env: &mut Env,
         context: &mut HtmlContext,
         output: &mut String,
@@ -130,11 +153,17 @@ impl Template {
         for node in nodes {
             match node {
                 Node::Text(text) => {
-                    let rendered = context.consume_literal(text);
-                    output.push_str(&rendered);
+                    context.consume_literal(text, |literal| output.push_str(literal));
                 }
                 Node::Eval(action) => {
                     if let Some(value) = eval_action(action, env)? {
+                        if let Value::SafeHtml(rendered) = &value {
+                            if context.mode == Mode::Text {
+                                output.push_str(rendered);
+                                context.consume_dynamic(rendered);
+                                continue;
+                            }
+                        }
                         let rendered = context.escape_value(&value)?;
                         output.push_str(&rendered);
                         context.consume_dynamic(&rendered);
@@ -168,7 +197,7 @@ impl Template {
                     env.push_scope();
                     let value = eval_header(expression, env)?;
                     if truth(&value) {
-                        let old_dot = std::mem::replace(&mut env.dot, value);
+                        let old_dot = std::mem::replace(&mut env.dot, Arc::new(value));
                         let result = self.render_nodes(body, env, context, output, depth);
                         env.dot = old_dot;
                         env.pop_scope();
@@ -193,7 +222,7 @@ impl Template {
                 } => {
                     env.push_scope();
                     let value = eval_header(expression, env)?;
-                    let entries = range_values(&value)?;
+                    let entries = range_values(value)?;
                     if entries.is_empty() {
                         let result = self.render_nodes(otherwise, env, context, output, depth);
                         env.pop_scope();
@@ -207,10 +236,10 @@ impl Template {
                         let old_dot = std::mem::replace(&mut env.dot, item.clone());
                         if !variables.is_empty() {
                             if variables.len() == 1 {
-                                env.assign(&variables[0], item.clone(), true)?;
+                                env.assign_shared(&variables[0], item.clone(), true)?;
                             } else {
-                                env.assign(&variables[0], index.clone(), true)?;
-                                env.assign(&variables[1], item, true)?;
+                                env.assign(&variables[0], index, true)?;
+                                env.assign_shared(&variables[1], item, true)?;
                             }
                         }
                         let result = self.render_nodes(body, env, context, output, depth);
@@ -237,7 +266,7 @@ impl Template {
                         Some(expression) => eval_pipeline(expression, env)?,
                         None => Value::Null,
                     };
-                    self.render_named(&name, target, data, env, context, output, depth)?;
+                    self.render_named(&name, target, Arc::new(data), env, context, output, depth)?;
                 }
                 Node::Break => return Ok(Flow::Break),
                 Node::Continue => return Ok(Flow::Continue),
@@ -277,6 +306,31 @@ enum Node {
     },
     Break,
     Continue,
+}
+
+fn static_text_size(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::Text(text) => text.len(),
+            Node::If {
+                branches,
+                otherwise,
+            } => branches
+                .iter()
+                .map(|(_, body)| static_text_size(body))
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(static_text_size(otherwise)),
+            Node::With {
+                body, otherwise, ..
+            }
+            | Node::Range {
+                body, otherwise, ..
+            } => static_text_size(body).saturating_add(static_text_size(otherwise)),
+            Node::Define { body, .. } => static_text_size(body),
+            Node::Eval(_) | Node::Template { .. } | Node::Break | Node::Continue => 0,
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,7 +732,7 @@ fn find_operator(input: &str, operator: &str) -> Option<usize> {
     None
 }
 
-fn split_pipeline(input: &str) -> Result<Vec<String>, String> {
+fn split_pipeline(input: &str) -> Result<Vec<&str>, String> {
     let bytes = input.as_bytes();
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -703,7 +757,7 @@ fn split_pipeline(input: &str) -> Result<Vec<String>, String> {
         } else if byte == b')' {
             depth = depth.saturating_sub(1);
         } else if byte == b'|' && depth == 0 {
-            pieces.push(input[start..at].trim().to_owned());
+            pieces.push(input[start..at].trim());
             start = at + 1;
         }
         at += 1;
@@ -711,11 +765,11 @@ fn split_pipeline(input: &str) -> Result<Vec<String>, String> {
     if quote.is_some() || depth != 0 {
         return Err("unclosed quote or parenthesis in pipeline".to_owned());
     }
-    pieces.push(input[start..].trim().to_owned());
+    pieces.push(input[start..].trim());
     Ok(pieces)
 }
 
-fn tokenize_words(input: &str) -> Result<Vec<String>, String> {
+fn tokenize_words(input: &str) -> Result<Vec<&str>, String> {
     let bytes = input.as_bytes();
     let mut words = Vec::new();
     let mut at = 0;
@@ -759,7 +813,7 @@ fn tokenize_words(input: &str) -> Result<Vec<String>, String> {
         if quote.is_some() || depth != 0 {
             return Err(format!("invalid expression near {:?}", &input[start..]));
         }
-        words.push(input[start..at].to_owned());
+        words.push(&input[start..at]);
     }
     Ok(words)
 }
@@ -833,9 +887,9 @@ enum Value {
     Int(i64),
     Float(f64),
     String(String),
-    SafeHtml(String),
-    List(Vec<Value>),
-    Object(Vec<(String, Value)>),
+    SafeHtml(Arc<String>),
+    List(Arc<Vec<Value>>),
+    Object(Arc<Vec<(String, Value)>>),
     Function(String),
     Method(String, Box<Value>),
 }
@@ -854,7 +908,10 @@ fn page_value(page: &Page) -> Value {
         ("WritingURL", Value::string(&page.writing_url)),
         ("Description", Value::string(&page.description)),
         ("Canonical", Value::string(&page.canonical)),
-        ("Nav", Value::List(page.nav.iter().map(nav_value).collect())),
+        (
+            "Nav",
+            Value::List(Arc::new(page.nav.iter().map(nav_value).collect())),
+        ),
         ("Article", article_value(&page.article)),
         (
             "Previous",
@@ -869,11 +926,13 @@ fn page_value(page: &Page) -> Value {
         ),
         (
             "Years",
-            Value::List(page.years.iter().map(year_value).collect()),
+            Value::List(Arc::new(page.years.iter().map(year_value).collect())),
         ),
         (
             "BookYears",
-            Value::List(page.book_years.iter().map(book_year_value).collect()),
+            Value::List(Arc::new(
+                page.book_years.iter().map(book_year_value).collect(),
+            )),
         ),
     ])
 }
@@ -892,7 +951,7 @@ fn article_value(article: &Article) -> Value {
             "Published",
             article.published.map(Value::Bool).unwrap_or(Value::Null),
         ),
-        ("Body", Value::SafeHtml(article.body.clone())),
+        ("Body", Value::SafeHtml(Arc::new(article.body.clone()))),
     ])
 }
 
@@ -908,7 +967,7 @@ fn year_value(year: &YearGroup) -> Value {
         ("Year", Value::string(&year.year)),
         (
             "Articles",
-            Value::List(year.articles.iter().map(article_value).collect()),
+            Value::List(Arc::new(year.articles.iter().map(article_value).collect())),
         ),
     ])
 }
@@ -918,37 +977,37 @@ fn book_year_value(year: &BookYear) -> Value {
         ("Year", Value::string(&year.year)),
         (
             "Books",
-            Value::List(year.books.iter().map(book_value).collect()),
+            Value::List(Arc::new(year.books.iter().map(book_value).collect())),
         ),
     ])
 }
 
 fn book_value(book: &Book) -> Value {
     let mut fields = match article_value(book) {
-        Value::Object(fields) => fields,
+        Value::Object(fields) => fields.as_ref().clone(),
         _ => unreachable!(),
     };
     fields.push(("ID".to_owned(), Value::string(&book.id)));
-    Value::Object(fields)
+    Value::Object(Arc::new(fields))
 }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Object(
+    Value::Object(Arc::new(
         fields
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
-    )
+    ))
 }
 
 struct Env {
-    root: Value,
-    dot: Value,
-    vars: Vec<HashMap<String, Value>>,
+    root: Arc<Value>,
+    dot: Arc<Value>,
+    vars: Vec<HashMap<String, Arc<Value>>>,
 }
 
 impl Env {
-    fn new(root: Value) -> Self {
+    fn new(root: Arc<Value>) -> Self {
         let mut first = HashMap::new();
         first.insert("$".to_owned(), root.clone());
         Self {
@@ -968,7 +1027,7 @@ impl Env {
         }
     }
 
-    fn variable(&self, name: &str) -> Option<Value> {
+    fn variable(&self, name: &str) -> Option<Arc<Value>> {
         self.vars
             .iter()
             .rev()
@@ -976,6 +1035,15 @@ impl Env {
     }
 
     fn assign(&mut self, name: &str, value: Value, declaration: bool) -> Result<(), String> {
+        self.assign_shared(name, Arc::new(value), declaration)
+    }
+
+    fn assign_shared(
+        &mut self,
+        name: &str,
+        value: Arc<Value>,
+        declaration: bool,
+    ) -> Result<(), String> {
         if !name.starts_with('$') {
             return Err(format!("invalid variable name {name:?}"));
         }
@@ -1073,14 +1141,27 @@ fn assign_values(
 }
 
 fn eval_pipeline(input: &str, env: &Env) -> Result<Value, String> {
+    let simple = input.trim();
+    if !simple.is_empty()
+        && !simple.bytes().any(|byte| {
+            byte.is_ascii_whitespace() || matches!(byte, b'|' | b'(' | b')' | b'\'' | b'"' | b'`')
+        })
+    {
+        let value = eval_atom(simple, env)?;
+        return match value {
+            Value::Function(name) => call_function(&name, Vec::new()),
+            Value::Method(name, receiver) => call_method(&name, *receiver, Vec::new()),
+            value => Ok(value),
+        };
+    }
     let commands = split_pipeline(input)?;
     let mut previous = None;
     for command in commands {
-        let words = tokenize_words(&command)?;
+        let words = tokenize_words(command)?;
         if words.is_empty() {
             return Err("empty pipeline command".to_owned());
         }
-        let first = eval_atom(&words[0], env)?;
+        let first = eval_atom(words[0], env)?;
         if let Value::Function(name) = &first {
             if matches!(name.as_str(), "and" | "or") {
                 previous = Some(eval_logic(name, &words[1..], previous.take(), env)?);
@@ -1106,7 +1187,7 @@ fn eval_pipeline(input: &str, env: &Env) -> Result<Value, String> {
 
 fn eval_logic(
     name: &str,
-    arguments: &[String],
+    arguments: &[&str],
     previous: Option<Value>,
     env: &Env,
 ) -> Result<Value, String> {
@@ -1149,7 +1230,7 @@ fn eval_atom(token: &str, env: &Env) -> Result<Value, String> {
         "true" => return Ok(Value::Bool(true)),
         "false" => return Ok(Value::Bool(false)),
         "nil" => return Ok(Value::Null),
-        "." => return Ok(env.dot.clone()),
+        "." => return Ok((*env.dot).clone()),
         _ => {}
     }
     if let Ok(value) = token.parse::<i64>() {
@@ -1196,41 +1277,49 @@ fn is_function(name: &str) -> bool {
 }
 
 fn eval_path(path: &str, env: &Env) -> Result<Value, String> {
-    let (mut value, rest) = if let Some(rest) = path.strip_prefix("$.") {
-        (env.root.clone(), rest)
-    } else if path == "$" {
-        (env.root.clone(), "")
-    } else if let Some(rest) = path.strip_prefix('$') {
+    if let Some(rest) = path.strip_prefix("$.") {
+        return eval_path_fields(&env.root, rest);
+    }
+    if path == "$" {
+        return Ok((*env.root).clone());
+    }
+    if let Some(rest) = path.strip_prefix('$') {
         let (variable, rest) = match rest.split_once('.') {
             Some((variable, rest)) => (format!("${variable}"), rest),
             None => (format!("${rest}"), ""),
         };
-        (
-            env.variable(&variable)
-                .ok_or_else(|| format!("undefined variable {variable}"))?,
-            rest,
-        )
-    } else {
-        (env.dot.clone(), path.strip_prefix('.').unwrap_or(""))
-    };
-    if rest.is_empty() {
-        return Ok(value);
+        let value = env
+            .variable(&variable)
+            .ok_or_else(|| format!("undefined variable {variable}"))?;
+        return eval_path_fields(&value, rest);
     }
-    for field in rest.split('.') {
-        value = get_field(value, field)?;
-    }
-    Ok(value)
+    eval_path_fields(&env.dot, path.strip_prefix('.').unwrap_or(""))
 }
 
-fn get_field(value: Value, field: &str) -> Result<Value, String> {
-    if field == "Link" {
-        return Ok(Value::Method(field.to_owned(), Box::new(value)));
+fn eval_path_fields(value: &Value, rest: &str) -> Result<Value, String> {
+    if rest.is_empty() {
+        return Ok(value.clone());
     }
+    let mut fields = rest.split('.').peekable();
+    let mut current = value;
+    while let Some(field) = fields.next() {
+        if field == "Link" {
+            if let Some(next) = fields.peek() {
+                return Err(format!("can't evaluate field {next}"));
+            }
+            return Ok(Value::Method(field.to_owned(), Box::new(current.clone())));
+        }
+        current = get_field(current, field)?;
+    }
+    Ok(current.clone())
+}
+
+fn get_field<'a>(value: &'a Value, field: &str) -> Result<&'a Value, String> {
     match value {
         Value::Object(fields) => fields
             .iter()
             .find(|(name, _)| name == field)
-            .map(|(_, value)| value.clone())
+            .map(|(_, value)| value)
             .ok_or_else(|| format!("can't evaluate field {field} on object")),
         Value::Null => Err(format!("can't evaluate field {field} on nil")),
         _ => Err(format!("can't evaluate field {field}")),
@@ -1241,11 +1330,11 @@ fn call_method(name: &str, receiver: Value, args: Vec<Value>) -> Result<Value, S
     match name {
         "Link" if args.len() == 1 => {
             let mut fields = match receiver {
-                Value::Object(fields) => fields,
+                Value::Object(fields) => fields.as_ref().clone(),
                 _ => return Err("Link method requires an article".to_owned()),
             };
             fields.push(("Rel".to_owned(), Value::String(string_value(&args[0]))));
-            Ok(Value::Object(fields))
+            Ok(Value::Object(Arc::new(fields)))
         }
         "Link" => Err("Link method requires one argument".to_owned()),
         _ => Err(format!("unknown method {name}")),
@@ -1332,7 +1421,8 @@ fn call_function(name: &str, mut args: Vec<Value>) -> Result<Value, String> {
         "len" => {
             require_count(name, &args, 1)?;
             let length = match &args[0] {
-                Value::String(value) | Value::SafeHtml(value) => value.len(),
+                Value::String(value) => value.len(),
+                Value::SafeHtml(value) => value.len(),
                 Value::List(values) => values.len(),
                 Value::Object(fields) => fields.len(),
                 Value::Null => return Err("len of nil".to_owned()),
@@ -1403,7 +1493,8 @@ fn equal(left: &Value, right: &Value) -> Result<bool, String> {
         (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
         (Value::String(a), Value::String(b)) => a == b,
         (Value::SafeHtml(a), Value::SafeHtml(b)) => a == b,
-        (Value::String(a), Value::SafeHtml(b)) | (Value::SafeHtml(a), Value::String(b)) => a == b,
+        (Value::String(a), Value::SafeHtml(b)) => a == b.as_str(),
+        (Value::SafeHtml(a), Value::String(b)) => a.as_str() == b,
         (Value::List(_), _)
         | (Value::Object(_), _)
         | (_, Value::List(_))
@@ -1415,12 +1506,10 @@ fn equal(left: &Value, right: &Value) -> Result<bool, String> {
 fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, String> {
     use std::cmp::Ordering;
     match (left, right) {
-        (Value::String(a), Value::String(b)) | (Value::SafeHtml(a), Value::SafeHtml(b)) => {
-            Ok(a.cmp(b))
-        }
-        (Value::String(a), Value::SafeHtml(b)) | (Value::SafeHtml(a), Value::String(b)) => {
-            Ok(a.cmp(b))
-        }
+        (Value::String(a), Value::String(b)) => Ok(a.cmp(b)),
+        (Value::SafeHtml(a), Value::SafeHtml(b)) => Ok(a.cmp(b)),
+        (Value::String(a), Value::SafeHtml(b)) => Ok(a.as_str().cmp(b.as_str())),
+        (Value::SafeHtml(a), Value::String(b)) => Ok(a.as_str().cmp(b)),
         (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
         (Value::Float(a), Value::Float(b)) => a
             .partial_cmp(b)
@@ -1445,20 +1534,19 @@ fn index_values(args: &[Value]) -> Result<Value, String> {
     if args.len() < 2 {
         return Err("index requires a collection and an index".to_owned());
     }
-    let mut value = args[0].clone();
-    for index in &args[1..] {
-        value = match (&value, index) {
+    let mut value = &args[0];
+    for (offset, index) in args[1..].iter().enumerate() {
+        value = match (value, index) {
             (Value::List(values), Value::Int(index)) => {
                 let index: usize = (*index).try_into().map_err(|_| "index out of range")?;
                 values
                     .get(index)
-                    .cloned()
                     .ok_or_else(|| "index out of range".to_owned())?
             }
             (Value::Object(fields), Value::String(key)) => fields
                 .iter()
                 .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
+                .map(|(_, value)| value)
                 .ok_or_else(|| format!("map has no key {key:?}"))?,
             (Value::String(text), Value::Int(index)) => {
                 let byte = *index as usize;
@@ -1466,12 +1554,15 @@ fn index_values(args: &[Value]) -> Result<Value, String> {
                     .as_bytes()
                     .get(byte)
                     .ok_or_else(|| "string index out of range".to_owned())?;
-                Value::Int(i64::from(*character))
+                if offset + 1 != args.len() - 1 {
+                    return Err("index requires a slice index or map key".to_owned());
+                }
+                return Ok(Value::Int(i64::from(*character)));
             }
             _ => return Err("index requires a slice index or map key".to_owned()),
         };
     }
-    Ok(value)
+    Ok(value.clone())
 }
 
 fn go_print(values: &[Value]) -> String {
@@ -1558,7 +1649,8 @@ fn display(value: &Value) -> String {
         Value::Bool(value) => value.to_string(),
         Value::Int(value) => value.to_string(),
         Value::Float(value) => value.to_string(),
-        Value::String(value) | Value::SafeHtml(value) => value.clone(),
+        Value::String(value) => value.clone(),
+        Value::SafeHtml(value) => value.as_str().to_owned(),
         Value::List(values) => format!(
             "[{}]",
             values.iter().map(display).collect::<Vec<_>>().join(" ")
@@ -1582,7 +1674,8 @@ fn display(value: &Value) -> String {
 
 fn string_value(value: &Value) -> String {
     match value {
-        Value::String(value) | Value::SafeHtml(value) => value.clone(),
+        Value::String(value) => value.clone(),
+        Value::SafeHtml(value) => value.as_str().to_owned(),
         _ => display(value),
     }
 }
@@ -1593,33 +1686,36 @@ fn truth(value: &Value) -> bool {
         Value::Bool(value) => *value,
         Value::Int(value) => *value != 0,
         Value::Float(value) => *value != 0.0,
-        Value::String(value) | Value::SafeHtml(value) => !value.is_empty(),
+        Value::String(value) => !value.is_empty(),
+        Value::SafeHtml(value) => !value.is_empty(),
         Value::List(values) => !values.is_empty(),
         Value::Object(fields) => !fields.is_empty(),
         Value::Function(_) | Value::Method(_, _) => true,
     }
 }
 
-fn range_values(value: &Value) -> Result<Vec<(Value, Value)>, String> {
+fn range_values(value: Value) -> Result<Vec<(Value, Arc<Value>)>, String> {
+    let kind = type_name(&value);
     match value {
         Value::List(values) => Ok(values
             .iter()
+            .cloned()
             .enumerate()
-            .map(|(index, value)| (Value::Int(index as i64), value.clone()))
+            .map(|(index, value)| (Value::Int(index as i64), Arc::new(value)))
             .collect()),
         Value::Object(fields) => {
-            let mut fields: Vec<_> = fields.iter().collect();
+            let mut fields = fields.as_ref().clone();
             fields.sort_by(|left, right| left.0.cmp(&right.0));
             Ok(fields
                 .into_iter()
-                .map(|(key, value)| (Value::String(key.clone()), value.clone()))
+                .map(|(key, value)| (Value::String(key), Arc::new(value)))
                 .collect())
         }
-        Value::Int(length) if *length >= 0 => Ok((0..*length)
-            .map(|index| (Value::Int(index), Value::Int(index)))
+        Value::Int(length) if length >= 0 => Ok((0..length)
+            .map(|index| (Value::Int(index), Arc::new(Value::Int(index))))
             .collect()),
         Value::Null => Ok(Vec::new()),
-        _ => Err(format!("range can't iterate over {}", type_name(value))),
+        _ => Err(format!("range can't iterate over {kind}")),
     }
 }
 
@@ -1685,9 +1781,8 @@ fn escape_js_string(value: &str) -> String {
 
 fn js_expression(value: &Value) -> Result<String, String> {
     match value {
-        Value::String(value) | Value::SafeHtml(value) => {
-            Ok(format!("\"{}\"", escape_js_string(value)))
-        }
+        Value::String(value) => Ok(format!("\"{}\"", escape_js_string(value))),
+        Value::SafeHtml(value) => Ok(format!("\"{}\"", escape_js_string(value))),
         Value::Bool(_) | Value::Int(_) | Value::Float(_) => Ok(display(value)),
         Value::Null => Ok("null".to_owned()),
         Value::List(_) | Value::Object(_) => js_json(value),
@@ -1702,7 +1797,8 @@ fn js_json(value: &Value) -> Result<String, String> {
     match value {
         Value::Null => Ok("null".to_owned()),
         Value::Bool(_) | Value::Int(_) | Value::Float(_) => Ok(display(value)),
-        Value::String(value) | Value::SafeHtml(value) => Ok(json_string(value)),
+        Value::String(value) => Ok(json_string(value)),
+        Value::SafeHtml(value) => Ok(json_string(value)),
         Value::List(values) => Ok(format!(
             "[{}]",
             values
@@ -2039,7 +2135,7 @@ impl HtmlContext {
     fn escape_value(&self, value: &Value) -> Result<String, String> {
         if let Value::SafeHtml(value) = value {
             if self.mode == Mode::Text {
-                return Ok(value.clone());
+                return Ok(value.as_ref().clone());
             }
         }
         match self.mode {
@@ -2091,8 +2187,7 @@ impl HtmlContext {
         }
     }
 
-    fn consume_literal(&mut self, text: &str) -> String {
-        let mut output = String::with_capacity(text.len());
+    fn consume_literal(&mut self, text: &str, mut write: impl FnMut(&str)) {
         let mut rest = text;
         loop {
             if self.mode == Mode::Comment {
@@ -2104,24 +2199,23 @@ impl HtmlContext {
                 break;
             }
             let Some(open) = rest.find("<!--") else {
-                output.push_str(rest);
+                write(rest);
                 self.consume(rest, true);
                 break;
             };
             let before = &rest[..open];
-            output.push_str(before);
+            write(before);
             self.consume(before, true);
             rest = &rest[open..];
             if self.mode == Mode::Text {
                 self.mode = Mode::Comment;
                 rest = &rest[4..];
             } else {
-                output.push_str("<!--");
+                write("<!--");
                 self.consume("<!--", true);
                 rest = &rest[4..];
             }
         }
-        output
     }
 
     fn consume_dynamic(&mut self, text: &str) {
@@ -2134,6 +2228,10 @@ impl HtmlContext {
         while at < bytes.len() {
             match self.mode {
                 Mode::Text => {
+                    let Some(relative) = bytes[at..].iter().position(|byte| *byte == b'<') else {
+                        break;
+                    };
+                    at += relative;
                     if bytes[at..].starts_with(b"<!--") {
                         self.mode = Mode::Comment;
                         at += 4;
@@ -2392,7 +2490,7 @@ fn validate_context_nodes(
     for node in nodes {
         match node {
             Node::Text(text) => {
-                context.consume_literal(text);
+                context.consume_literal(text, |_| {});
             }
             Node::Eval(action) => {
                 if action_assignment(action).is_none() {
@@ -2671,6 +2769,22 @@ mod tests {
     }
 
     #[test]
+    fn expression_fast_paths_preserve_shared_values_and_html_context() {
+        let dir = TestDir::new();
+        let path = dir.put(
+            "fast-path-context.html",
+            "π{{.Article.Body}}|<title>{{.Article.Body}}</title>|{{.Title}}|{{$.Title}}|{{$title := .Title}}{{$title}}|{{print .Title}}",
+        );
+        let mut data = page();
+        data.article.body = "<b>trusted & raw</b>".to_owned();
+
+        assert_eq!(
+            Template::parse_file(path).unwrap().render(&data).unwrap(),
+            "π<b>trusted & raw</b>|<title>&lt;b&gt;trusted &amp; raw&lt;/b&gt;</title>|A &lt;title&gt;|A &lt;title&gt;|A &lt;title&gt;|A &lt;title&gt;"
+        );
+    }
+
+    #[test]
     fn supports_custom_templates_pipelines_calls_and_whitespace_trim() {
         let dir = TestDir::new();
         let path = dir.put(
@@ -2854,6 +2968,26 @@ mod tests {
         );
         let output = Template::parse_file(path).unwrap().render(&page()).unwrap();
         assert_eq!(output, "false|true|right|chosen");
+    }
+
+    #[test]
+    fn index_reads_nested_values_and_preserves_string_index_errors() {
+        let dir = TestDir::new();
+        let path = dir.put(
+            "nested-index.html",
+            "{{index .Nav 0 \"Title\"}}|{{index \"abc\" 1}}",
+        );
+        assert_eq!(
+            Template::parse_file(path).unwrap().render(&page()).unwrap(),
+            "Home|98"
+        );
+
+        let path = dir.put("bad-index.html", "{{index \"a\" 2 0}}");
+        let error = Template::parse_file(path)
+            .unwrap()
+            .render(&page())
+            .unwrap_err();
+        assert!(error.contains("string index out of range"), "{error}");
     }
 
     #[test]

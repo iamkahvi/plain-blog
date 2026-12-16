@@ -1,7 +1,7 @@
 use crate::markdown::render_markdown;
 use chrono::NaiveDate;
 use glob::{glob_with, MatchOptions};
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::env;
@@ -230,7 +230,7 @@ where
             }
             Some("body") => explicit.body = Some(map.next_value::<Option<String>>()?),
             _ => {
-                let _: IgnoredAny = map.next_value()?;
+                map.next_value::<crate::config::SkipValue>()?;
             }
         }
     }
@@ -460,6 +460,17 @@ fn serde_type_error(message: &str) -> Option<(String, &'static str)> {
 }
 
 fn parse_front_matter(input: &[u8]) -> Result<Article, serde_yaml::Error> {
+    let mut documents = serde_yaml::Deserializer::from_slice(input);
+    match documents.next() {
+        Some(document) => match Article::deserialize(document) {
+            Ok(article) => Ok(article),
+            Err(_) => parse_front_matter_legacy(input),
+        },
+        None => Ok(Article::default()),
+    }
+}
+
+fn parse_front_matter_legacy(input: &[u8]) -> Result<Article, serde_yaml::Error> {
     let mut validation = serde_yaml::Deserializer::from_slice(input);
     if let Some(document) = validation.next() {
         crate::config::SkipValue::deserialize(document)?;
@@ -662,6 +673,223 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct OriginalArticleFields {
+        title: Option<Option<String>>,
+        description: Option<Option<String>>,
+        date: Option<Option<String>>,
+        url: Option<Option<String>>,
+        substack: Option<Option<String>>,
+        author: Option<Option<String>>,
+        permalink: Option<Option<String>>,
+        render: Option<Option<String>>,
+        published: Option<Option<bool>>,
+        body: Option<Option<String>>,
+    }
+
+    impl OriginalArticleFields {
+        fn overlay(&mut self, later: Self) {
+            macro_rules! overlay_field {
+                ($field:ident) => {
+                    if later.$field.is_some() {
+                        self.$field = later.$field;
+                    }
+                };
+            }
+            overlay_field!(title);
+            overlay_field!(description);
+            overlay_field!(date);
+            overlay_field!(url);
+            overlay_field!(substack);
+            overlay_field!(author);
+            overlay_field!(permalink);
+            overlay_field!(render);
+            overlay_field!(published);
+            overlay_field!(body);
+        }
+
+        fn into_article(self) -> Article {
+            Article {
+                title: self.title.flatten().unwrap_or_default(),
+                description: self.description.flatten().unwrap_or_default(),
+                date: self.date.flatten().unwrap_or_default(),
+                url: self.url.flatten().unwrap_or_default(),
+                substack: self.substack.flatten().unwrap_or_default(),
+                author: self.author.flatten().unwrap_or_default(),
+                permalink: self.permalink.flatten().unwrap_or_default(),
+                render: self.render.flatten().unwrap_or_default(),
+                published: self.published.flatten(),
+                body: self.body.flatten().unwrap_or_default(),
+            }
+        }
+    }
+
+    struct OriginalMergeFields(OriginalArticleFields);
+
+    impl<'de> Deserialize<'de> for OriginalMergeFields {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct OriginalMergeFieldsVisitor;
+
+            impl<'de> Visitor<'de> for OriginalMergeFieldsVisitor {
+                type Value = OriginalMergeFields;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a YAML mapping or a sequence of mappings")
+                }
+
+                fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    read_original_article_fields(map).map(OriginalMergeFields)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut mappings = Vec::new();
+                    while let Some(mapping) = seq.next_element::<OriginalArticleFields>()? {
+                        mappings.push(mapping);
+                    }
+                    let mut fields = OriginalArticleFields::default();
+                    for mapping in mappings.into_iter().rev() {
+                        fields.overlay(mapping);
+                    }
+                    Ok(OriginalMergeFields(fields))
+                }
+            }
+
+            deserializer.deserialize_any(OriginalMergeFieldsVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OriginalArticleFields {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct OriginalArticleFieldsVisitor;
+
+            impl<'de> Visitor<'de> for OriginalArticleFieldsVisitor {
+                type Value = OriginalArticleFields;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a YAML mapping")
+                }
+
+                fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    read_original_article_fields(map)
+                }
+            }
+
+            deserializer.deserialize_any(OriginalArticleFieldsVisitor)
+        }
+    }
+
+    fn read_original_article_fields<'de, A>(mut map: A) -> Result<OriginalArticleFields, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        use serde::de::IgnoredAny;
+
+        let mut merged = OriginalArticleFields::default();
+        let mut explicit = OriginalArticleFields::default();
+        let mut seen_keys = Vec::new();
+
+        while let Some(FieldKey(key)) = map.next_key()? {
+            if seen_keys.contains(&key) {
+                return Err(de::Error::custom(format!("duplicate mapping key {key:?}")));
+            }
+            seen_keys.push(key.clone());
+            match key.as_str() {
+                Some("<<") => merged.overlay(map.next_value::<OriginalMergeFields>()?.0),
+                Some("title") => explicit.title = Some(map.next_value::<Option<String>>()?),
+                Some("description") => {
+                    explicit.description = Some(map.next_value::<Option<String>>()?)
+                }
+                Some("date") => explicit.date = Some(map.next_value::<Option<String>>()?),
+                Some("url") => explicit.url = Some(map.next_value::<Option<String>>()?),
+                Some("substack") => explicit.substack = Some(map.next_value::<Option<String>>()?),
+                Some("author") => explicit.author = Some(map.next_value::<Option<String>>()?),
+                Some("permalink") => explicit.permalink = Some(map.next_value::<Option<String>>()?),
+                Some("render") => explicit.render = Some(map.next_value::<Option<String>>()?),
+                Some("published") => {
+                    explicit.published =
+                        Some(map.next_value::<Option<LegacyBool>>()?.map(|value| value.0))
+                }
+                Some("body") => explicit.body = Some(map.next_value::<Option<String>>()?),
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+
+        merged.overlay(explicit);
+        Ok(merged)
+    }
+
+    struct OriginalArticle(Article);
+
+    impl<'de> Deserialize<'de> for OriginalArticle {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct OriginalArticleVisitor;
+
+            impl<'de> Visitor<'de> for OriginalArticleVisitor {
+                type Value = OriginalArticle;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a YAML mapping or null")
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    Ok(OriginalArticle(Article::default()))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    Ok(OriginalArticle(Article::default()))
+                }
+
+                fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    read_original_article_fields(map)
+                        .map(|fields| OriginalArticle(fields.into_article()))
+                }
+            }
+
+            deserializer.deserialize_any(OriginalArticleVisitor)
+        }
+    }
+
+    fn parse_front_matter_at_head(input: &[u8]) -> Result<Article, serde_yaml::Error> {
+        let mut validation = serde_yaml::Deserializer::from_slice(input);
+        if let Some(document) = validation.next() {
+            crate::config::SkipValue::deserialize(document)?;
+        }
+        let mut documents = serde_yaml::Deserializer::from_slice(input);
+        match documents.next() {
+            Some(document) => OriginalArticle::deserialize(document).map(|article| article.0),
+            None => Ok(Article::default()),
+        }
+    }
+
     #[test]
     fn reads_front_matter_and_preserves_body_bytes() {
         let dir = TestDir::new();
@@ -765,6 +993,119 @@ mod tests {
         assert_eq!(nulls.body, "");
         assert_eq!(nulls.published, None);
         assert_eq!(parse_front_matter(b"null").unwrap(), Article::default());
+    }
+
+    #[test]
+    fn front_matter_fast_path_matches_original_head_parser() {
+        let typed_error_with_invalid_tail = b"title: [not, a, string]\nunknown: [unterminated\n";
+        let cases = [
+            (
+                "custom tag in unknown nested value",
+                b"title: Valid\nunknown: {nested: !custom [one, two]}\n".as_slice(),
+            ),
+            (
+                "standard tag in unknown nested value",
+                b"title: Valid\nunknown: !!binary SGVsbG8=\n".as_slice(),
+            ),
+            (
+                "custom scalar tag in unknown value",
+                b"title: Valid\nunknown: !custom scalar\n".as_slice(),
+            ),
+            (
+                "custom empty tag in unknown value",
+                b"title: Valid\nunknown: !custom\n".as_slice(),
+            ),
+            (
+                "global tag in unknown mapping",
+                b"title: Valid\nunknown: !<tag:example.com,2024:custom> {item: value}\n".as_slice(),
+            ),
+            (
+                "alias in unknown nested value",
+                b"title: Valid\nunknown: &nested {items: [one]}\ncopy: *nested\n".as_slice(),
+            ),
+            (
+                "alias in unknown sequence",
+                b"title: Valid\nunknown: &items [one, two]\ncopy: [*items, *items]\n".as_slice(),
+            ),
+            (
+                "aliased article scalar",
+                b"title: &name 00123\ndescription: *name\n".as_slice(),
+            ),
+            (
+                "merge aliases and explicit override",
+                b"defaults: &defaults {title: 00123, date: 2024-01-01}\n<<: *defaults\ntitle: explicit\n".as_slice(),
+            ),
+            (
+                "merge sequence",
+                b"first: &first {title: first, author: one}\nsecond: &second {date: 2024-01-01, author: two}\n<<: [*first, *second]\n".as_slice(),
+            ),
+            (
+                "merge with explicit null override",
+                b"defaults: &defaults {title: inherited, description: inherited}\n<<: *defaults\ntitle: null\n".as_slice(),
+            ),
+            (
+                "duplicate key inside merged mapping",
+                b"defaults: &defaults {title: first, title: second}\n<<: *defaults\n".as_slice(),
+            ),
+            (
+                "malformed nested sequence",
+                b"title: Valid\nunknown: [one, {two: [three]\n".as_slice(),
+            ),
+            (
+                "malformed nested tagged value",
+                b"title: Valid\nunknown: !custom {items: [one, two}\n".as_slice(),
+            ),
+            (
+                "unresolved alias in unknown value",
+                b"title: Valid\nunknown: *missing\n".as_slice(),
+            ),
+            (
+                "duplicate article key",
+                b"title: first\ntitle: second\n".as_slice(),
+            ),
+            (
+                "duplicate unknown key",
+                b"title: Valid\nunknown: one\nunknown: two\n".as_slice(),
+            ),
+            (
+                "duplicate nested key in ignored value",
+                b"title: Valid\nunknown: {key: first, key: second}\n".as_slice(),
+            ),
+            (
+                "typed error precedes malformed nested value",
+                typed_error_with_invalid_tail.as_slice(),
+            ),
+            (
+                "malformed nested value precedes typed error",
+                b"unknown: [unterminated\ntitle: [not, a, string]\n".as_slice(),
+            ),
+            (
+                "invalid tag syntax",
+                b"title: Valid\nunknown: !<tag:yaml.org,2002:seq [one]\n".as_slice(),
+            ),
+            (
+                "first document only",
+                b"title: first\n---\ntitle: second\n".as_slice(),
+            ),
+            (
+                "malformed second document remains unparsed",
+                b"title: first\n---\nunknown: [unterminated\n".as_slice(),
+            ),
+        ];
+
+        for (name, yaml) in cases {
+            let fast = parse_front_matter(yaml).map_err(|error| error.to_string());
+            let original = parse_front_matter_at_head(yaml).map_err(|error| error.to_string());
+            assert_eq!(fast, original, "case: {name}: {yaml:?}");
+        }
+
+        let error = parse_front_matter(typed_error_with_invalid_tail)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("invalid type"),
+            "typed error took precedence over syntax error: {error}"
+        );
     }
 
     #[test]

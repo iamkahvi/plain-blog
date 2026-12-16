@@ -93,38 +93,11 @@ pub fn build_with_content(
     let book_years = content::read_books(content_dir)?;
     let mut articles = Vec::new();
     for directory in ["writing/posts", "writing/newsletter"] {
-        for file in glob_paths(&content_dir.join(directory).join("*.md"))? {
-            let slug = file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .strip_suffix(".md")
-                .unwrap_or_default()
-                .to_owned();
-            if slug.is_empty() || slug == "." || slug == ".." {
-                return Err(format!("{}: invalid filename", file.display()));
+        let files = glob_paths(&content_dir.join(directory).join("*.md"))?;
+        for result in read_articles_parallel(&files, &pages["writing"].url) {
+            if let Some(article) = result? {
+                articles.push(article);
             }
-
-            let default_url = format!("{}{slug}/", pages["writing"].url);
-            let mut article = content::read_article(&file, &default_url, "article")?;
-            if article.published == Some(false) {
-                continue;
-            }
-            if !article.permalink.is_empty() {
-                if article.permalink == "/" || !valid_permalink(&article.permalink) {
-                    return Err(format!(
-                        "{}: invalid permalink {}",
-                        file.display(),
-                        crate::config::go_quote(&article.permalink)
-                    ));
-                }
-                article.url = format!(
-                    "{}{}",
-                    pages["writing"].url,
-                    article.permalink.trim_start_matches('/')
-                );
-            }
-            articles.push(article);
         }
     }
 
@@ -266,6 +239,72 @@ fn output_name(url: &str) -> String {
         name.push_str("index.html");
     }
     name
+}
+
+fn read_articles_parallel(
+    files: &[PathBuf],
+    writing_url: &str,
+) -> Vec<Result<Option<content::Article>, String>> {
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(8)
+        .min(files.len());
+    if workers <= 1 {
+        return files
+            .iter()
+            .map(|file| read_build_article(file, writing_url))
+            .collect();
+    }
+
+    let chunk_size = files.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|file| read_build_article(file, writing_url))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("article worker panicked"))
+            .collect()
+    })
+}
+
+fn read_build_article(file: &Path, writing_url: &str) -> Result<Option<content::Article>, String> {
+    let slug = file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .strip_suffix(".md")
+        .unwrap_or_default()
+        .to_owned();
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(format!("{}: invalid filename", file.display()));
+    }
+
+    let default_url = format!("{writing_url}{slug}/");
+    let mut article = content::read_article(file, &default_url, "article")?;
+    if article.published == Some(false) {
+        return Ok(None);
+    }
+    if !article.permalink.is_empty() {
+        if article.permalink == "/" || !valid_permalink(&article.permalink) {
+            return Err(format!(
+                "{}: invalid permalink {}",
+                file.display(),
+                crate::config::go_quote(&article.permalink)
+            ));
+        }
+        article.url = format!("{writing_url}{}", article.permalink.trim_start_matches('/'));
+    }
+    Ok(Some(article))
 }
 
 fn valid_permalink(route: &str) -> bool {
@@ -661,6 +700,39 @@ mod tests {
         assert!(build_with_content(&root.0, root.build_content())
             .unwrap_err()
             .contains("output conflict"));
+    }
+
+    #[test]
+    fn preserves_article_error_order_in_parallel_batches() {
+        let root = fixture();
+        root.put(
+            "content/writing/posts/.md",
+            "---\ntitle: Hidden\ndate: 2020-01-01\n---\nBody\n",
+        );
+        root.put(
+            "content/writing/posts/a.md",
+            "---\ntitle: A\ndate: invalid\n---\nBody\n",
+        );
+        let error = build_with_content(&root.0, root.build_content()).unwrap_err();
+        assert!(
+            error.ends_with("/writing/posts/.md: invalid filename"),
+            "{error}"
+        );
+
+        let root = fixture();
+        root.put(
+            "content/writing/posts/a.md",
+            "---\ntitle: A\ndate: 2026-01-01\npermalink: /bad\n---\nBody\n",
+        );
+        root.put(
+            "content/writing/posts/b.md",
+            "---\ndate: 2026-01-02\n---\nBody\n",
+        );
+        let error = build_with_content(&root.0, root.build_content()).unwrap_err();
+        assert!(
+            error.contains("/writing/posts/a.md: invalid permalink"),
+            "{error}"
+        );
     }
 
     #[test]

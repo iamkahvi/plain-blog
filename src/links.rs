@@ -11,6 +11,10 @@ const EXTERNAL_LINK_ICON: &str = "<svg class=\"external-link-icon\" viewBox=\"0 
 
 /// Mark external HTTP links and add safe new-tab attributes by default.
 pub fn external_links(input: &str) -> Result<String, String> {
+    if !input.contains('<') {
+        return Ok(input.to_owned());
+    }
+
     let mut output = String::with_capacity(input.len());
     let mut position = 0;
     let mut anchor_suffixes = Vec::<String>::new();
@@ -876,6 +880,13 @@ mod tests {
             &format!("{ICON}<span class=\"visually-hidden\"> ({description})</span></a>"),
             1,
         )
+    }
+
+    #[test]
+    fn returns_plain_text_without_markup_unchanged() {
+        for input in ["", "plain text", "text &amp; more", "Unicode: café"] {
+            assert_eq!(external_links(input).unwrap(), input);
+        }
     }
 
     #[test]
