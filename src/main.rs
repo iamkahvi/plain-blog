@@ -14,7 +14,15 @@ fn main() {
                 files.len()
             );
         }
-        [command] if command == "dev" => fatal("dev is not implemented"),
+        [command] if command == "dev" => {
+            blog::dev::http::initialize();
+            blog::dev::load_dev_env(std::path::Path::new("."))
+                .unwrap_or_else(|error| fatal(&error));
+            match blog::dev::serve(".", "127.0.0.1:8080") {
+                Ok(()) => fatal("<nil>"),
+                Err(error) => fatal(&error),
+            }
+        }
         _ => fatal("usage: go run . [build|dev]"),
     }
 }

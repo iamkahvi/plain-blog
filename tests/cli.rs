@@ -96,11 +96,71 @@ fn build_command_uses_current_directory_and_preserves_dist_on_error() {
 }
 
 #[test]
-fn dev_is_not_implemented() {
-    let output = run(&["dev"]);
+fn dev_loads_dotenv_without_overriding_shell_values() {
+    let root = std::env::temp_dir().join(format!("blog-cli-dev-env-{}", std::process::id()));
+    let local = root.join("local-content");
+    let shell = root.join("shell-content");
+    for path in [
+        local.join("home"),
+        shell.join("home"),
+        root.join("content/home"),
+        root.join("templates"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(root.join("site.yaml"), "domain: example.test\n").unwrap();
+    fs::write(root.join("templates/layout.html"), "{{.Article.Body}}").unwrap();
+    for path in [&local, &shell, &root.join("content")] {
+        fs::write(path.join("home/home.md"), "---\npermalink: /\n---\nbody\n").unwrap();
+    }
+    fs::write(
+        root.join(".env.local"),
+        format!("export BLOG_CONTENT_DIR='{}'\n", local.display()),
+    )
+    .unwrap();
+    let run = |content: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blog"));
+        command
+            .arg("dev")
+            .current_dir(&root)
+            .env_remove("BLOG_CONTENT_DIR");
+        if let Some(content) = content {
+            command.env("BLOG_CONTENT_DIR", content);
+        }
+        command.output().unwrap()
+    };
+    for (output, expected) in [(run(None), &local), (run(Some(&shell)), &shell)] {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&expected.join("home/home.md").display().to_string()),
+            "{stderr}"
+        );
+        assert!(stderr.contains("missing title"), "{stderr}");
+    }
+    let empty = run(Some(Path::new("")));
+    assert_eq!(empty.status.code(), Some(1));
+    let error = String::from_utf8(empty.stderr).unwrap();
+    assert!(error.contains("content/home/home.md"), "{error}");
+    assert!(!error.contains(&local.display().to_string()), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dev_reports_dotenv_errors_before_build() {
+    let root = std::env::temp_dir().join(format!("blog-cli-dev-error-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(".env.local"), "BROKEN$KEY=value\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_blog"))
+        .arg("dev")
+        .current_dir(&root)
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8(output.stderr)
         .unwrap()
-        .ends_with(" dev is not implemented\n"));
+        .contains("unexpected character"));
+    fs::remove_dir_all(root).unwrap();
 }
