@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
@@ -37,13 +39,68 @@ fn invalid_arguments_exit_with_usage() {
 }
 
 #[test]
-fn unimplemented_commands_fail_without_usage() {
-    for command in ["build", "dev"] {
-        let output = run(&[command]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8(output.stderr)
-            .unwrap()
-            .ends_with(&format!(" {command} is not implemented\n")));
+fn build_command_uses_current_directory_and_preserves_dist_on_error() {
+    let root = std::env::temp_dir().join(format!("blog-cli-build-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let put = |path: &str, contents: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    put("site.yaml", "domain: test.example.org\n");
+    put(
+        "templates/layout.html",
+        "<h1>{{.Article.Title}}</h1>{{.Article.Body}}\n",
+    );
+    put(".env.local", "not a valid assignment\n");
+    put("dist/stale.txt", "old");
+    for (name, route) in [
+        ("home", "/"),
+        ("writing", "/writing/"),
+        ("book-shelf", "/book-shelf/"),
+        ("projects", "/projects/"),
+    ] {
+        put(
+            &format!("content/{name}/{name}.md"),
+            &format!("---\ntitle: {name}\npermalink: {route}\n---\nBody.\n"),
+        );
     }
+    let run_build = || {
+        Command::new(env!("CARGO_BIN_EXE_blog"))
+            .arg("build")
+            .current_dir(&root)
+            .env_remove("BLOG_CONTENT_DIR")
+            .output()
+            .unwrap()
+    };
+    let failed = run_build();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8(failed.stderr)
+        .unwrap()
+        .contains("missing public/style.css"));
+    assert!(root.join("dist/stale.txt").exists());
+    put("public/style.css", "body {}\n");
+    let built = run_build();
+    assert!(built.status.success());
+    assert!(built.stdout.is_empty());
+    assert!(String::from_utf8(built.stderr)
+        .unwrap()
+        .ends_with(" wrote 6 files to dist/\n"));
+    assert!(!root.join("dist/stale.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("dist/index.html")).unwrap(),
+        "<h1>home</h1><p>Body.</p>\n\n"
+    );
+    assert!(Path::new(&root).join("dist/sitemap.xml").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dev_is_not_implemented() {
+    let output = run(&["dev"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .ends_with(" dev is not implemented\n"));
 }

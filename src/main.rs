@@ -5,9 +5,16 @@ fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [command] if command == "source-hash" => println!(),
-        [command] if command == "build" || command == "dev" => {
-            fatal(&format!("{} is not implemented", command.to_string_lossy()));
+        [command] if command == "build" => {
+            let files = blog::build::build(".").unwrap_or_else(|error| fatal(&error));
+            blog::build::write_site(".", &files).unwrap_or_else(|error| fatal(&error));
+            eprintln!(
+                "{} wrote {} files to dist/",
+                chrono::Local::now().format("%Y/%m/%d %H:%M:%S"),
+                files.len()
+            );
         }
+        [command] if command == "dev" => fatal("dev is not implemented"),
         _ => fatal("usage: go run . [build|dev]"),
     }
 }
