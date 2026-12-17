@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod build;
 pub mod comments;
 pub mod config;

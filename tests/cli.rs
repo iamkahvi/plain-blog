@@ -177,8 +177,51 @@ fn dev_reports_dotenv_errors_before_build() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("unexpected character"));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(".env.local"), "{error}");
+    assert!(error.contains("Error parsing line"), "{error}");
+    assert!(!error.contains("site.yaml"), "{error}");
+    fs::write(root.join(".env.local"), b"VALUE=bad\0value\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_blog"))
+        .arg("dev")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(error.contains("NUL in environment value"), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_preserves_non_utf8_shell_values() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = std::env::temp_dir().join(format!("blog-cli-non-utf8-{}", std::process::id()));
+    fs::create_dir_all(root.join("templates")).unwrap();
+    let shell = std::ffi::OsString::from_vec(b"nonexistent-\xff".to_vec());
+    fs::create_dir_all(root.join("local-content/home")).unwrap();
+    fs::write(
+        root.join("local-content/home/home.md"),
+        "---\npermalink: /\n---\nbody\n",
+    )
+    .unwrap();
+    fs::write(root.join("site.yaml"), "domain: example.test\n").unwrap();
+    fs::write(root.join("templates/layout.html"), "{{.Article.Body}}").unwrap();
+    fs::write(root.join(".env.local"), "BLOG_CONTENT_DIR=local-content\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_blog"))
+        .arg("dev")
+        .current_dir(&root)
+        .env("BLOG_CONTENT_DIR", &shell)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("home/home.md must have permalink /"),
+        "{error}"
+    );
+    assert!(!error.contains("missing title"), "{error}");
     fs::remove_dir_all(root).unwrap();
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::process;
 
@@ -15,7 +17,6 @@ fn main() {
             );
         }
         [command] if command == "dev" => {
-            blog::dev::http::initialize();
             blog::dev::load_dev_env(std::path::Path::new("."))
                 .unwrap_or_else(|error| fatal(&error));
             match blog::dev::serve(".", "127.0.0.1:8080") {

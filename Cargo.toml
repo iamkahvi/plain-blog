@@ -5,12 +5,13 @@ edition = "2021"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-getrandom = "0.3"
+dotenvy = "0.15"
 glob = "0.3"
 html-escape = "0.3"
-httpdate = "1"
 linkify = "0.10"
 lol_html = "2"
+mime_guess = "2"
+percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
