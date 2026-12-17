@@ -11,6 +11,7 @@ html-escape = "0.3"
 linkify = "0.10"
 lol_html = "2"
 mime_guess = "2"
+minijinja = { version = "2", features = ["builtins"] }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }

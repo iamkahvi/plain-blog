@@ -1,11 +1,33 @@
+{% macro article_link_title(link, rel) -%}
+{%- if rel == "prev" -%}<span aria-hidden="true">←&nbsp;</span>{%- endif -%}{{ link.title }}{%- if rel == "next" -%}<span aria-hidden="true">&nbsp;→</span>{%- endif -%}
+{%- endmacro -%}
+{% macro article_link(link, rel) -%}
+{%- if link.substack -%}
+<a href="{{ link.substack }}" target="_blank" rel="{% if rel %}{{ rel }} {% endif %}noopener noreferrer" data-newsletter-substack>{{ article_link_title(link, rel) }}</a>
+{%- endif -%}
+<a href="{{ link.url }}"{% if rel %} rel="{{ rel }}"{% endif %}{% if link.substack %} data-newsletter-local hidden{% endif %}>{{ article_link_title(link, rel) }}</a>
+{%- endmacro -%}
+{% macro list(kind, years) %}
+{% if years %}
+{% if kind == "home" %}<ul class="articles">{% endif %}
+{% for year in years %}
+  {% if kind != "home" %}<h2>{{ year.year }}</h2><ul class="articles">{% endif %}
+    {% for article in year.articles %}
+      <li>{{ article_link(article, "") }} - <time datetime="{{ article.date }}">{{ short_date(article.date) }}</time></li>
+    {% endfor %}
+  {% if kind != "home" %}</ul>{% endif %}
+{% endfor %}
+{% if kind == "home" %}</ul>{% endif %}
+{% endif %}
+{% endmacro -%}
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{if ne .Kind "home"}}{{.Title}} | {{end}}{{.SiteTitle}}</title>
-  {{if .Description}}<meta name="description" content="{{.Description}}">{{end}}
-  {{if .Canonical}}<link rel="canonical" href="{{.Canonical}}">{{end}}
+  <title>{% if kind != "home" %}{{ title }} | {% endif %}{{ site_title }}</title>
+  {% if description %}<meta name="description" content="{{ description }}">{% endif %}
+  {% if canonical %}<link rel="canonical" href="{{ canonical }}">{% endif %}
   <link rel="icon" href="/favicon.ico">
   <script src="/font-mode.js"></script>
   <link rel="stylesheet" href="/style.css">
@@ -15,73 +37,54 @@
 <body>
   <header>
     <nav aria-label="main navigation">
-      {{range $i, $link := .Nav}}{{if $i}} · {{end}}<a href="{{$link.URL}}">{{$link.Title}}</a>{{end}}
+      {% for link in nav %}{% if not loop.first %} · {% endif %}<a href="{{ link.url }}">{{ link.title }}</a>{% endfor %}
     </nav>
   </header>
   <main>
-    {{if eq .Kind "home"}}
-      <h1>{{.Article.Title}}</h1>
-      {{.Article.Body}}
+    {% if kind == "home" %}
+      <h1>{{ article.title }}</h1>
+      {{ article.body | safe }}
       <h2>recent writing</h2>
-      {{template "list" .}}
-      <p><a href="{{.WritingURL}}">all writing →</a></p>
+      {{ list(kind, years) }}
+      <p><a href="{{ writing_url }}">all writing →</a></p>
       <p><button id="theme-toggle" type="button" hidden>switch theme</button></p>
-    {{else if eq .Kind "writing"}}
-      <h1>{{.Article.Title}}</h1>
-      {{.Article.Body}}
-      {{template "list" .}}
-    {{else if eq .Kind "books"}}
-      <h1>{{.Article.Title}}</h1>
-      {{.Article.Body}}
-      {{range .BookYears}}
+    {% elif kind == "writing" %}
+      <h1>{{ article.title }}</h1>
+      {{ article.body | safe }}
+      {{ list(kind, years) }}
+    {% elif kind == "books" %}
+      <h1>{{ article.title }}</h1>
+      {{ article.body | safe }}
+      {% for year in book_years %}
         <section class="book-year">
-          <h2>{{.Year}}</h2>
-          {{range .Books}}
-            <article class="book" id="{{.ID}}">
-              <header class="book-header"><h3><a href="#{{.ID}}">{{.Title}}</a></h3> <span>by {{.Author}}{{if ge .Date "2019-01-01"}} · <time datetime="{{.Date}}">{{shortDate .Date}}</time>{{end}}</span></header>
-              {{.Body}}
+          <h2>{{ year.year }}</h2>
+          {% for book in year.books %}
+            <article class="book" id="{{ book.id }}">
+              <header class="book-header"><h3><a href="#{{ book.id | url_fragment }}">{{ book.title }}</a></h3> <span>by {{ book.author }}{% if book.date >= "2019-01-01" %} · <time datetime="{{ book.date }}">{{ short_date(book.date) }}</time>{% endif %}</span></header>
+              {{ book.body | safe }}
             </article>
-          {{end}}
+          {% endfor %}
         </section>
-      {{end}}
-    {{else}}
+      {% endfor %}
+    {% else %}
       <article>
-        {{if .Article.Date}}<header class="article-header">{{end}}
-        <h1>{{.Article.Title}}</h1>
-        {{if .Article.Date}}<time datetime="{{.Article.Date}}">{{date .Article.Date}}</time>
-        </header>{{end}}
-        {{.Article.Body}}
+        {% if article.date %}<header class="article-header">{% endif %}
+        <h1>{{ article.title }}</h1>
+        {% if article.date %}<time datetime="{{ article.date }}">{{ date(article.date) }}</time>
+        </header>{% endif %}
+        {{ article.body | safe }}
       </article>
-      {{if or .Previous .Next}}
+      {% if previous or next %}
         <nav class="post-nav" aria-label="Post navigation">
-          {{with .Previous}}{{template "article-link" (.Link "prev")}}{{end}}
-          {{with .Next}}{{template "article-link" (.Link "next")}}{{end}}
+          {% if previous %}{{ article_link(previous, "prev") }}{% endif %}
+          {% if next %}{{ article_link(next, "next") }}{% endif %}
         </nav>
-      {{end}}
-    {{end}}
+      {% endif %}
+    {% endif %}
   </main>
   <script type="module" src="/mermaid.js"></script>
 </body>
 </html>
-{{define "list"}}
-{{if .Years}}
-{{if eq .Kind "home"}}<ul class="articles">{{end}}
-{{range .Years}}
-  {{if ne $.Kind "home"}}<h2>{{.Year}}</h2><ul class="articles">{{end}}
-    {{range .Articles}}
-      <li>{{template "article-link" (.Link "")}} - <time datetime="{{.Date}}">{{shortDate .Date}}</time></li>
-    {{end}}
-  {{if ne $.Kind "home"}}</ul>{{end}}
-{{end}}
-{{if eq .Kind "home"}}</ul>{{end}}
-{{end}}
-{{end}}
-{{define "article-link" -}}
-  {{- if .Substack -}}
-    <a href="{{.Substack}}" target="_blank" rel="{{if .Rel}}{{.Rel}} {{end}}noopener noreferrer" data-newsletter-substack>{{template "article-link-title" .}}</a>
-  {{- end -}}
-  <a href="{{.URL}}"{{if .Rel}} rel="{{.Rel}}"{{end}}{{if .Substack}} data-newsletter-local hidden{{end}}>{{template "article-link-title" .}}</a>
-{{- end}}
-{{define "article-link-title" -}}
-  {{if eq .Rel "prev"}}<span aria-hidden="true">←&nbsp;</span>{{end}}{{.Title}}{{if eq .Rel "next"}}<span aria-hidden="true">&nbsp;→</span>{{end}}
-{{- end}}
+
+
+{# Preserve the layout's trailing whitespace. #}

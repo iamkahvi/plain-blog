@@ -50,7 +50,7 @@ fn build_command_uses_current_directory_and_preserves_dist_on_error() {
     put("site.yaml", "domain: test.example.org\n");
     put(
         "templates/layout.html",
-        "<h1>{{.Article.Title}}</h1>{{.Article.Body}}\n",
+        "<h1>{{ article.title }}</h1>{{ article.body | safe }}\n",
     );
     put(".env.local", "not a valid assignment\n");
     put("dist/stale.txt", "old");
@@ -127,7 +127,11 @@ fn dev_loads_dotenv_without_overriding_shell_values() {
         fs::create_dir_all(path).unwrap();
     }
     fs::write(root.join("site.yaml"), "domain: example.test\n").unwrap();
-    fs::write(root.join("templates/layout.html"), "{{.Article.Body}}").unwrap();
+    fs::write(
+        root.join("templates/layout.html"),
+        "{{ article.body | safe }}",
+    )
+    .unwrap();
     for path in [&local, &shell, &root.join("content")] {
         fs::write(path.join("home/home.md"), "---\npermalink: /\n---\nbody\n").unwrap();
     }
@@ -208,7 +212,11 @@ fn dev_preserves_non_utf8_shell_values() {
     )
     .unwrap();
     fs::write(root.join("site.yaml"), "domain: example.test\n").unwrap();
-    fs::write(root.join("templates/layout.html"), "{{.Article.Body}}").unwrap();
+    fs::write(
+        root.join("templates/layout.html"),
+        "{{ article.body | safe }}",
+    )
+    .unwrap();
     fs::write(root.join(".env.local"), "BLOG_CONTENT_DIR=local-content\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_blog"))
         .arg("dev")

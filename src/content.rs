@@ -1,7 +1,7 @@
 use crate::markdown::render_markdown;
 use chrono::NaiveDate;
 use glob::{glob_with, MatchOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -9,7 +9,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 /// Front matter and rendered body for a page, post, newsletter, or book.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Article {
     pub title: String,
@@ -40,14 +40,15 @@ impl Article {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct YearGroup {
     pub year: String,
     pub articles: Vec<Article>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Book {
+    #[serde(flatten)]
     pub article: Article,
     pub id: String,
 }
@@ -60,19 +61,19 @@ impl Deref for Book {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct BookYear {
     pub year: String,
     pub books: Vec<Book>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct NavLink {
     pub title: String,
     pub url: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Page {
     pub title: String,
     pub kind: String,

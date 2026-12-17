@@ -19,7 +19,7 @@ pub fn build_with_content(
     let root = root.as_ref();
     let content_dir = content_dir.as_ref();
     let domain = crate::config::site_domain(root)?;
-    let template = crate::template::Template::parse_file(root.join("templates/layout.html"))?;
+    let template = crate::template::Template::load(root)?;
     let mut pages = BTreeMap::new();
 
     for file in glob_paths(&content_dir.join("*/*.md"))? {

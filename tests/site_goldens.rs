@@ -2,6 +2,7 @@ use blog::build::build_with_content;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn files_under(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
     for entry in fs::read_dir(directory).unwrap() {
@@ -14,6 +15,47 @@ fn files_under(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<
                 path.strip_prefix(root).unwrap().to_path_buf(),
                 fs::read(&path).unwrap(),
             );
+        }
+    }
+}
+
+static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+struct FixtureRoot(PathBuf);
+
+impl FixtureRoot {
+    fn new(input: &Path) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "blog-site-golden-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join("templates")).unwrap();
+        fs::copy(input.join("site.yaml"), path.join("site.yaml")).unwrap();
+        let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/layout.html");
+        fs::copy(template, path.join("templates/layout.html")).unwrap();
+        copy_tree(&input.join("public"), &path.join("public"));
+        Self(path)
+    }
+}
+
+impl Drop for FixtureRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&source_path, &destination_path);
+        } else {
+            fs::copy(source_path, destination_path).unwrap();
         }
     }
 }
@@ -252,7 +294,8 @@ fn normalize_tag(tag: &str, in_table: bool) -> String {
 }
 
 fn normalize_text_entities(text: &str) -> String {
-    text.replace("&#39;", "'")
+    text.replace("&#x2f;", "/")
+        .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&#34;", "\"")
         .replace("&quot;", "\"")
@@ -260,7 +303,8 @@ fn normalize_text_entities(text: &str) -> String {
 }
 
 fn normalize_tag_entities(tag: &str) -> String {
-    tag.replace("&#x27;", "&#39;")
+    tag.replace("&#x2f;", "/")
+        .replace("&#x27;", "&#39;")
         .replace("&#34;", "&quot;")
         .replace("&#43;", "+")
 }
@@ -429,7 +473,8 @@ fn site_fixture_outputs_match_every_file() {
     for name in ["baseline", "markdown", "comments", "metadata-links"] {
         let input = fixture_root.join("inputs").join(name);
         let expected_dir = fixture_root.join("outputs").join(name);
-        let built = build_with_content(&input, input.join("content")).unwrap();
+        let root = FixtureRoot::new(&input);
+        let built = build_with_content(&root.0, input.join("content")).unwrap();
         let actual: BTreeMap<_, _> = built
             .into_iter()
             .map(|(url, bytes)| {
@@ -535,8 +580,8 @@ mod tests {
 
     #[test]
     fn normalization_accepts_listed_character_reference_spellings() {
-        let expected = "<p>It&#39;s &#34;great&#34; &#43; ready.</p><a title=\"&#39; &#34; &#43;\" href=\"/a&#43;b\">Link</a>";
-        let actual = "<p>It&#x27;s &quot;great&quot; + ready.</p><a title=\"&#x27; &quot; +\" href=\"/a+b\">Link</a>";
+        let expected = "<p>It&#39;s &#34;great&#34; &#43; ready / now.</p><a title=\"&#39; &#34; &#43;\" href=\"/a&#43;b\">Link</a>";
+        let actual = "<p>It&#x27;s &quot;great&quot; + ready &#x2f; now.</p><a title=\"&#x27; &quot; +\" href=\"&#x2f;a+b\">Link</a>";
 
         assert_eq!(
             normalize_html_syntax(expected),

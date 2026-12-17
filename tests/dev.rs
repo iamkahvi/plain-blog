@@ -24,7 +24,7 @@ impl Fixture {
         root.put("site.yaml", "domain: example.test\n");
         root.put(
             "templates/layout.html",
-            "<html><body>{{.Article.Body}}</body></html>",
+            "<html><body>{{ article.body | safe }}</body></html>",
         );
         root.put("public/style.css", "body {}\n");
         root.put("public/assets/sound.m4a", "sound");
