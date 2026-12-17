@@ -12,9 +12,8 @@ hash() {
 }
 
 {
-	find . -type d \( -name .git -o -name node_modules -o -name dist -o -name .cloudflare -o -name .wrangler \) -prune -o \
-		-type f -name '*.go' ! -name '*_test.go' -print
-	printf '%s\n' ./go.mod ./go.sum ./scripts/build-linux.sh
+	find ./src -type f -name '*.rs' -print
+	printf '%s\n' ./Cargo.toml ./Cargo.lock ./scripts/build-linux.sh
 } | LC_ALL=C sort | while IFS= read -r file; do
 	printf '%s\000' "$file"
 	hash < "$file"

@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 expected=$(./scripts/source-hash.sh)
 actual=$(./bin/blog-linux-amd64 source-hash)
 if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
-	fail 'The Linux generator does not match the Go source. Run ./scripts/build-linux.sh.'
+	fail 'The Linux generator does not match the Rust source. Run ./scripts/build-linux.sh.'
 fi
 
 cli="$PWD/node_modules/.bin/ob"

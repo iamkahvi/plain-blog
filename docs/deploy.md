@@ -55,9 +55,9 @@ If you switch from Artifacts, keep the existing Deploy Hook for `plain-blog` on 
 
 ## Git hook
 
-Use the [Git hook command in the README](../README.md#production-builds) once per clone. The hook rebuilds and stages `bin/blog-linux-amd64` after changes to Go source, dependencies, or generator build scripts. It uses the staged source and keeps local changes to the executable that you did not stage.
+Use the [Git hook command in the README](../README.md#production-builds) once per clone. The hook rebuilds and stages `bin/blog-linux-amd64` after changes to Rust source, Cargo dependencies, or generator build scripts. It uses staged source and keeps local changes to the executable that you did not stage.
 
-Stage the changed files. Run `git commit` without file paths or `--only`. The executable build uses Go 1.27.3 and downloads it if necessary. The production build rejects an executable that does not match the source hash, even if you bypass the hook.
+Stage the changed files. Run `git commit` without file paths or `--only`. Cargo builds the executable for `x86_64-unknown-linux-musl`. The production build rejects an executable that does not match the source hash, even if you bypass the hook.
 
 ## Start a build from Obsidian
 

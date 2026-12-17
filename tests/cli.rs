@@ -10,10 +10,15 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn source_hash_prints_empty_default() {
-    let output = run(&["source-hash"]);
+fn source_hash_prints_compile_time_value() {
+    let expected = option_env!("BLOG_SOURCE_HASH").unwrap_or("");
+    let output = Command::new(env!("CARGO_BIN_EXE_blog"))
+        .arg("source-hash")
+        .env("BLOG_SOURCE_HASH", "runtime-only-value")
+        .output()
+        .expect("run blog");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"\n");
+    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert!(output.stderr.is_empty());
 }
 
@@ -31,7 +36,10 @@ fn invalid_arguments_exit_with_usage() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.ends_with(" usage: go run . [build|dev]\n"), "{error}");
+        assert!(
+            error.ends_with(" usage: cargo run -- [build|dev]\n"),
+            "{error}"
+        );
         assert_eq!(error.as_bytes()[4], b'/');
         assert_eq!(error.as_bytes()[7], b'/');
         assert_eq!(error.as_bytes()[10], b' ');

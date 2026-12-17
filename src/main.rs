@@ -6,7 +6,9 @@ use std::process;
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [command] if command == "source-hash" => println!(),
+        [command] if command == "source-hash" => {
+            println!("{}", option_env!("BLOG_SOURCE_HASH").unwrap_or(""));
+        }
         [command] if command == "build" => {
             let files = blog::build::build(".").unwrap_or_else(|error| fatal(&error));
             blog::build::write_site(".", &files).unwrap_or_else(|error| fatal(&error));
@@ -24,7 +26,7 @@ fn main() {
                 Err(error) => fatal(&error),
             }
         }
-        _ => fatal("usage: go run . [build|dev]"),
+        _ => fatal("usage: cargo run -- [build|dev]"),
     }
 }
 

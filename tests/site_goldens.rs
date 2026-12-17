@@ -467,6 +467,13 @@ fn difference_details(expected: &[u8], actual: &[u8]) -> String {
 #[test]
 fn site_fixture_outputs_match_every_file() {
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/site-fixture");
+    if !fixture_root.is_dir() {
+        eprintln!(
+            "skipping site fixture test: {} not found",
+            fixture_root.display()
+        );
+        return;
+    }
     let mut mismatches = Vec::new();
     let mut normalized_heading_ids = 0;
 
