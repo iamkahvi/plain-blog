@@ -47,7 +47,7 @@ flowchart LR
 
 The browser loads [Pele](https://pele.run/) only on pages with Mermaid blocks. Diagrams fit the available width and use the site colors. If JavaScript is off or a diagram fails to appear, the browser shows the diagram source.
 
-The site uses Pele 1.13.0 from `public/vendor/pele/1.13.0/`. To update Pele, run `npm pack pele@<version>`. Copy `dist/pele.js` and `LICENSE` to the new version directory. Update the paths in `public/mermaid.js` and `main_test.go`.
+The site uses Pele 1.13.0 from `public/vendor/pele/1.13.0/`. To update Pele, run `npm pack pele@<version>`. Copy `dist/pele.js` and `LICENSE` to the new version directory. Update the path in `public/mermaid.js`.
 
 ## Search metadata
 

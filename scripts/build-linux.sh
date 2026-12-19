@@ -3,11 +3,17 @@ set -eu
 
 cd "$(dirname "$0")/.."
 hash=$(./scripts/source-hash.sh)
+if ! rustup target list --installed | grep -Fxq x86_64-unknown-linux-musl; then
+	echo 'Install the Linux target: rustup target add x86_64-unknown-linux-musl' >&2
+	exit 1
+fi
 mkdir -p bin
 tmp=$(mktemp "bin/blog-linux-amd64.XXXXXX")
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
+target_dir=${CARGO_TARGET_DIR:-target}
 
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=go1.27.3 \
-	go build -trimpath -buildvcs=false -ldflags="-s -w -X main.sourceHash=$hash" -o "$tmp" .
+BLOG_SOURCE_HASH="$hash" RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C strip=symbols" \
+	cargo build --release --locked --target x86_64-unknown-linux-musl
+cp "$target_dir/x86_64-unknown-linux-musl/release/blog" "$tmp"
 chmod 755 "$tmp"
 mv "$tmp" bin/blog-linux-amd64
