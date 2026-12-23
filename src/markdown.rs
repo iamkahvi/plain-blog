@@ -1,5 +1,7 @@
 use linkify::{LinkFinder, LinkKind};
-use pulldown_cmark::{html, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    html, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -9,8 +11,9 @@ pub(crate) fn render_markdown(markdown: &str) -> String {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
-    let parsed = Parser::new_ext(markdown, options)
-        .into_offset_iter()
+    // The parser splits text at possible delimiters such as `_`, `~`, and `[`.
+    // Merge the parts so that linkify_text sees each bare URL as a whole.
+    let parsed = TextMergeWithOffset::new(Parser::new_ext(markdown, options).into_offset_iter())
         .collect::<Vec<_>>();
     let parsed = preserve_soft_breaks_before_html_blocks(markdown, parsed);
     let parsed = add_heading_ids(parsed);
@@ -535,6 +538,23 @@ mod tests {
         assert!(html.contains(r#"<a href="https://site.example">local</a>"#));
         assert!(html.contains("blade.php."));
         assert!(!html.contains(r#"href="http://blade.php""#));
+    }
+
+    #[test]
+    fn linkifies_whole_urls_that_contain_markdown_delimiters() {
+        for url in [
+            "https://en.wikipedia.org/wiki/Foo_(film)",
+            "https://site.example/~user/page",
+            "https://site.example/a_b_c",
+            "https://site.example/?a_b=1&c[]=1",
+        ] {
+            let html = render_markdown(&format!("See {url} now.\n"));
+            let text = url.replace('&', "&amp;");
+            assert!(html.contains(&format!(">{text}</a> now.")), "{html}");
+            assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        }
+        assert!(render_markdown("(https://site.example/x_(y))\n")
+            .contains(r#"(<a href="https://site.example/x_(y)">https://site.example/x_(y)</a>)"#));
     }
 
     #[test]
