@@ -65,7 +65,7 @@ fn url_fragment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::{Article, Book, BookYear, NavLink, YearGroup};
+    use crate::content::{Article, Book, BookYear, NavLink, PageKind, YearGroup};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -94,10 +94,10 @@ mod tests {
         Template::load(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    fn page(kind: &str) -> Page {
+    fn page(kind: PageKind) -> Page {
         Page {
             title: "A <title>".into(),
-            kind: kind.into(),
+            kind,
             site_title: "Site".into(),
             description: "A & \"B\"".into(),
             canonical: "https://example.test/?a=1&b=2".into(),
@@ -117,7 +117,7 @@ mod tests {
 
     #[test]
     fn escapes_text_and_attributes_but_not_article_body() {
-        let html = layout().render(&page("home")).unwrap();
+        let html = layout().render(&page(PageKind::Home)).unwrap();
         assert!(html.contains("<title>Site</title>"));
         assert!(html.contains("<h1>A &lt;title&gt;</h1>"));
         assert!(html.contains("content=\"A &amp; &quot;B&quot;\""));
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn home_and_writing_lists_include_newsletter_links() {
-        let mut page = page("home");
+        let mut page = page(PageKind::Home);
         page.years = vec![YearGroup {
             year: "2024".into(),
             articles: vec![Article {
@@ -146,7 +146,7 @@ mod tests {
         assert!(home
             .contains("href=\"&#x2f;local&#x2f;\" data-newsletter-local hidden>New &amp; old</a>"));
         assert!(home.contains("<time datetime=\"2024-02-03\">02.03</time>"));
-        page.kind = "writing".into();
+        page.kind = PageKind::Writing;
         let writing = layout().render(&page).unwrap();
         assert!(writing.contains("<h2>2024</h2><ul class=\"articles\">"));
         assert!(!writing.contains("id=\"theme-toggle\""));
@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn books_render_years_safe_bodies_dates_and_fragment_encoding() {
-        let mut page = page("books");
+        let mut page = page(PageKind::Books);
         page.book_years = vec![BookYear {
             year: "2020".into(),
             books: vec![
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn article_renders_date_and_navigation() {
-        let mut page = page("article");
+        let mut page = page(PageKind::Article);
         page.article.date = "2024-02-03".into();
         page.previous = Some(Article {
             title: "Older & safer".into(),
@@ -221,14 +221,14 @@ mod tests {
         let temp = Temp::new("{{ date(article.date) }}");
         let error = Template::load(&temp.0)
             .unwrap()
-            .render(&page("article"))
+            .render(&page(PageKind::Article))
             .unwrap_err();
         assert!(error.contains("invalid date"), "{error}");
         assert!(error.contains("layout.html"), "{error}");
         let temp = Temp::new("{{ missing }}");
         assert!(Template::load(&temp.0)
             .unwrap()
-            .render(&page("article"))
+            .render(&page(PageKind::Article))
             .unwrap_err()
             .contains("undefined"));
         fs::remove_file(temp.0.join("templates/layout.html")).unwrap();

@@ -15,7 +15,7 @@ minijinja = { version = "2", features = ["builtins"] }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 sha2 = "0.10"
 tiny_http = "0.12"
 url = "2"

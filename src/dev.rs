@@ -328,14 +328,6 @@ fn log(message: &str) {
 pub fn serve(root: impl AsRef<Path>, addr: &str) -> Result<(), String> {
     let site = DevSite::new(root)?;
     log(&format!("serving http://{addr}"));
-    let listener = TcpListener::bind(addr).map_err(|error| {
-        let message = match error.kind() {
-            io::ErrorKind::AddrInUse => "bind: address already in use".to_owned(),
-            io::ErrorKind::AddrNotAvailable => "bind: cannot assign requested address".to_owned(),
-            io::ErrorKind::PermissionDenied => "bind: permission denied".to_owned(),
-            _ => error.to_string(),
-        };
-        format!("listen tcp {addr}: {message}")
-    })?;
+    let listener = TcpListener::bind(addr).map_err(|error| format!("listen on {addr}: {error}"))?;
     site.serve_listener(listener, Arc::new(AtomicBool::new(false)))
 }

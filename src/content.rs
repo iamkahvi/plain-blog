@@ -1,7 +1,7 @@
 use crate::markdown::render_markdown;
 use chrono::NaiveDate;
 use glob::{glob_with, MatchOptions};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -12,32 +12,30 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Article {
+    #[serde(deserialize_with = "null_as_empty")]
     pub title: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub description: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub date: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub url: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub substack: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub author: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub permalink: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub render: String,
     pub published: Option<bool>,
+    #[serde(deserialize_with = "null_as_empty")]
     pub body: String,
 }
 
-/// A link to an article with a relation such as `prev` or `next`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArticleLink<'a> {
-    pub article: &'a Article,
-    pub rel: String,
-}
-
-impl Article {
-    pub fn link(&self, rel: impl Into<String>) -> ArticleLink<'_> {
-        ArticleLink {
-            article: self,
-            rel: rel.into(),
-        }
-    }
+/// Obsidian writes an empty property as null, so read null as an empty string.
+fn null_as_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -73,10 +71,31 @@ pub struct NavLink {
     pub url: String,
 }
 
+/// The page type, which the layout reads as a lowercase string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageKind {
+    Home,
+    Writing,
+    Books,
+    Article,
+    #[default]
+    Page,
+}
+
+/// The metadata rules for a content file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    /// A page with an optional date.
+    Page,
+    /// A post, newsletter, or book, which must have a valid date.
+    Dated,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Page {
     pub title: String,
-    pub kind: String,
+    pub kind: PageKind,
     pub site_title: String,
     pub writing_url: String,
     pub description: String,
@@ -120,8 +139,14 @@ pub fn read_content(file: impl AsRef<Path>) -> Result<(Article, Vec<u8>), String
                 std::str::from_utf8(&data[first_newline + 1..line_start]).map_err(|error| {
                     format!("{}: front matter is not UTF-8: {error}", file.display())
                 })?;
-            let article = serde_yaml::from_str::<Option<Article>>(yaml)
-                .map_err(|error| format!("{}: invalid front matter YAML: {error}", file.display()))?
+            let article = serde_saphyr::from_str::<Option<Article>>(yaml)
+                .map_err(|error| {
+                    format!(
+                        "{}: invalid front matter YAML: {}",
+                        file.display(),
+                        error.without_snippet()
+                    )
+                })?
                 .unwrap_or_default();
             return Ok((article, data[line_end + 1..].to_vec()));
         }
@@ -142,14 +167,14 @@ fn missing_front_matter(file: &Path) -> String {
 pub fn read_article(
     file: impl AsRef<Path>,
     url: impl AsRef<str>,
-    kind: &str,
+    kind: ContentKind,
 ) -> Result<Article, String> {
     let file = file.as_ref();
     let (mut article, body) = read_content(file)?;
     if article.title.is_empty() {
         return Err(format!("{}: missing title", file.display()));
     }
-    if kind != "page" && !valid_date(&article.date) {
+    if kind == ContentKind::Dated && !valid_date(&article.date) {
         return Err(format!(
             "{}: invalid date {:?}",
             file.display(),
@@ -242,7 +267,7 @@ pub fn read_books(content: impl AsRef<Path>) -> Result<Vec<BookYear>, String> {
     let mut books = Vec::new();
     let mut ids: HashMap<String, PathBuf> = HashMap::new();
     for file in files {
-        let article = read_article(&file, "", "book")?;
+        let article = read_article(&file, "", ContentKind::Dated)?;
         if article.author.trim().is_empty() {
             return Err(format!("{}: missing author", file.display()));
         }
@@ -294,7 +319,7 @@ mod tests {
         fn new() -> Self {
             let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
             let path =
-                env::temp_dir().join(format!("go-blog-content-test-{}-{id}", std::process::id()));
+                env::temp_dir().join(format!("blog-content-test-{}-{id}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -340,12 +365,36 @@ mod tests {
     }
 
     #[test]
-    fn uses_plain_yaml_deserialization_without_merge_emulation() {
+    fn applies_yaml_merge_keys() {
         let dir = TestDir::new();
         let file = dir.put("merged.md", "---\ntemplate: &template {title: inherited, author: Ada}\n<<: *template\ntitle: explicit\n---\nBody\n");
         let article = read_content(file).unwrap().0;
         assert_eq!(article.title, "explicit");
-        assert_eq!(article.author, "");
+        assert_eq!(article.author, "Ada");
+    }
+
+    #[test]
+    fn reads_empty_properties_and_yaml_1_1_booleans() {
+        let dir = TestDir::new();
+        let file = dir.put(
+            "empty.md",
+            "---\ntitle: 2017\ndescription:\nsubstack: ~\npublished:\n---\nBody\n",
+        );
+        let article = read_content(file).unwrap().0;
+        assert_eq!(article.title, "2017");
+        assert_eq!(article.description, "");
+        assert_eq!(article.substack, "");
+        assert_eq!(article.published, None);
+
+        for (value, expected) in [
+            ("yes", true),
+            ("no", false),
+            ("true", true),
+            ("false", false),
+        ] {
+            let file = dir.put("bool.md", &format!("---\npublished: {value}\n---\n"));
+            assert_eq!(read_content(file).unwrap().0.published, Some(expected));
+        }
     }
 
     #[test]
@@ -355,7 +404,7 @@ mod tests {
             "post.md",
             "---\ntitle: Post\ndate: 2024-01-02\n---\nVisible %%private%% and `%%literal%%`.\n",
         );
-        let article = read_article(&file, "/post/", "post").unwrap();
+        let article = read_article(&file, "/post/", ContentKind::Dated).unwrap();
         assert_eq!(article.url, "/post/");
         assert!(article
             .body
@@ -365,7 +414,7 @@ mod tests {
             "bad-date.md",
             "---\ntitle: Bad\ndate: 2024-02-30\n---\nBody\n",
         );
-        assert!(read_article(bad_date, "", "post")
+        assert!(read_article(bad_date, "", ContentKind::Dated)
             .unwrap_err()
             .contains("invalid date"));
     }

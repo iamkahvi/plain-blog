@@ -193,7 +193,7 @@ fn cli_uses_default_port_and_reports_bind_errors() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("serving http://127.0.0.1:8080"), "{stderr}");
     assert!(
-        stderr.contains("listen tcp 127.0.0.1:8080: bind: address already in use"),
+        stderr.contains("listen on 127.0.0.1:8080: Address already in use"),
         "{stderr}"
     );
     assert!(!fixture.0.join("dist").exists());

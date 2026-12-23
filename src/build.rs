@@ -1,4 +1,4 @@
-use crate::content::{self, NavLink, Page};
+use crate::content::{self, ContentKind, NavLink, Page, PageKind};
 use glob::{glob_with, MatchOptions};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -34,12 +34,12 @@ pub fn build_with_content(
             continue;
         }
 
-        let mut article = content::read_article(&file, "", "page")?;
+        let mut article = content::read_article(&file, "", ContentKind::Page)?;
         if !valid_permalink(&article.permalink) {
             return Err(format!(
-                "{}: invalid permalink {}",
+                "{}: invalid permalink {:?}",
                 file.display(),
-                crate::config::go_quote(&article.permalink)
+                article.permalink
             ));
         }
         article.url = article.permalink.clone();
@@ -75,13 +75,9 @@ pub fn build_with_content(
 
     for directory in ["writing/posts", "writing/newsletter"] {
         let files = glob_paths(&content_dir.join(directory).join("*.md"))?;
-        articles.extend(
-            read_articles_parallel(&files, &writing_url)
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten(),
-        );
+        for file in &files {
+            articles.extend(read_build_article(file, &writing_url)?);
+        }
     }
     articles.sort_by(|left, right| {
         right
@@ -99,21 +95,26 @@ pub fn build_with_content(
     };
     let mut output = Outputs::default();
     let mut sitemap_urls = Vec::new();
-    for rendered in render_articles_parallel(&articles, &renderer) {
-        add_rendered_page(&mut output, &mut sitemap_urls, rendered?)?;
+    for index in 0..articles.len() {
+        let rendered = renderer.render(article_page(&articles, index))?;
+        add_rendered_page(&mut output, &mut sitemap_urls, rendered)?;
     }
 
     let recent = &articles[..articles.len().min(5)];
     for (name, article) in &pages {
         let (kind, years, page_books) = match name.as_str() {
-            "home" => ("home", content::group_by_year(recent), Vec::new()),
-            "writing" => ("writing", content::group_by_year(&articles), Vec::new()),
-            "book-shelf" => ("books", Vec::new(), book_years.clone()),
-            _ => ("page", Vec::new(), Vec::new()),
+            "home" => (PageKind::Home, content::group_by_year(recent), Vec::new()),
+            "writing" => (
+                PageKind::Writing,
+                content::group_by_year(&articles),
+                Vec::new(),
+            ),
+            "book-shelf" => (PageKind::Books, Vec::new(), book_years.clone()),
+            _ => (PageKind::Page, Vec::new(), Vec::new()),
         };
         let page = Page {
             title: article.title.clone(),
-            kind: kind.to_owned(),
+            kind,
             article: article.clone(),
             years,
             book_years: page_books,
@@ -248,47 +249,11 @@ impl PageRenderer<'_> {
     }
 }
 
-fn render_articles_parallel(
-    articles: &[content::Article],
-    renderer: &PageRenderer<'_>,
-) -> Vec<Result<RenderedPage, String>> {
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(8)
-        .min(articles.len());
-    if workers <= 1 {
-        return (0..articles.len())
-            .map(|index| renderer.render(article_page(articles, index)))
-            .collect();
-    }
-
-    let chunk_size = articles.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let workers = articles
-            .chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_index, chunk)| {
-                let start = chunk_index * chunk_size;
-                scope.spawn(move || {
-                    (start..start + chunk.len())
-                        .map(|index| renderer.render(article_page(articles, index)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("page worker panicked"))
-            .collect()
-    })
-}
-
 fn article_page(articles: &[content::Article], index: usize) -> Page {
     let article = &articles[index];
     Page {
         title: article.title.clone(),
-        kind: "article".to_owned(),
+        kind: PageKind::Article,
         article: article.clone(),
         previous: articles.get(index + 1).cloned(),
         next: index
@@ -327,42 +292,6 @@ fn glob_paths(pattern: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn read_articles_parallel(
-    files: &[PathBuf],
-    writing_url: &str,
-) -> Vec<Result<Option<content::Article>, String>> {
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(8)
-        .min(files.len());
-    if workers <= 1 {
-        return files
-            .iter()
-            .map(|file| read_build_article(file, writing_url))
-            .collect();
-    }
-
-    let chunk_size = files.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let workers = files
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|file| read_build_article(file, writing_url))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("article worker panicked"))
-            .collect()
-    })
-}
-
 fn read_build_article(file: &Path, writing_url: &str) -> Result<Option<content::Article>, String> {
     let slug = file
         .file_name()
@@ -375,16 +304,17 @@ fn read_build_article(file: &Path, writing_url: &str) -> Result<Option<content::
         return Err(format!("{}: invalid filename", file.display()));
     }
 
-    let mut article = content::read_article(file, format!("{writing_url}{slug}/"), "article")?;
+    let mut article =
+        content::read_article(file, format!("{writing_url}{slug}/"), ContentKind::Dated)?;
     if article.published == Some(false) {
         return Ok(None);
     }
     if !article.permalink.is_empty() {
         if article.permalink == "/" || !valid_permalink(&article.permalink) {
             return Err(format!(
-                "{}: invalid permalink {}",
+                "{}: invalid permalink {:?}",
                 file.display(),
-                crate::config::go_quote(&article.permalink)
+                article.permalink
             ));
         }
         article.url = format!("{writing_url}{}", article.permalink.trim_start_matches('/'));
@@ -486,8 +416,8 @@ mod tests {
     impl TestRoot {
         fn new() -> Self {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("go-blog-build-test-{}-{id}", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("blog-build-test-{}-{id}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             Self(path)

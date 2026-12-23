@@ -7,8 +7,14 @@ pub fn site_domain(root: impl AsRef<Path>) -> Result<String, String> {
     let file = root.as_ref().join("site.yaml");
     let source = fs::read_to_string(&file)
         .map_err(|error| format!("read site config {}: {error}", file.display()))?;
-    let config: SiteConfig = serde_yaml::from_str::<Option<SiteConfig>>(&source)
-        .map_err(|error| format!("parse site config {}: {error}", file.display()))?
+    let config: SiteConfig = serde_saphyr::from_str::<Option<SiteConfig>>(&source)
+        .map_err(|error| {
+            format!(
+                "parse site config {}: {}",
+                file.display(),
+                error.without_snippet()
+            )
+        })?
         .unwrap_or_default();
     let domain = config.domain;
 
@@ -41,11 +47,6 @@ fn valid_label(label: &str) -> bool {
         && alphanumeric(first)
         && alphanumeric(last)
         && chars.all(|ch| alphanumeric(ch) || ch == '-')
-}
-
-/// Keep this helper for callers that include values in error messages.
-pub(crate) fn go_quote(value: &str) -> String {
-    format!("{value:?}")
 }
 
 #[cfg(test)]
