@@ -557,10 +557,16 @@ printf '%s\n' 'mock-linux-binary' > "$out"
 chmod 755 "$out"
 "##,
     );
+    let mock_libdir = fixture.path().join("mock-musl-lib");
+    put(fixture.path(), "mock-musl-lib/libstd-mock.rlib", "");
     put_executable(
         fixture.path(),
-        "tools/rustup",
-        "#!/bin/sh\n[ \"$*\" = 'target list --installed' ] || exit 1\n[ \"$MOCK_CARGO_MODE\" = no-target ] || echo x86_64-unknown-linux-musl\n",
+        "tools/rustc",
+        &format!(
+            "#!/bin/sh\n[ \"$*\" = '--print target-libdir --target x86_64-unknown-linux-musl' ] || exit 1\nif [ \"$MOCK_CARGO_MODE\" = no-target ]; then\n\tprintf '%s\\n' '{}'\nelse\n\tprintf '%s\\n' '{}'\nfi\n",
+            fixture.path().join("missing-musl-lib").display(),
+            mock_libdir.display(),
+        ),
     );
 }
 

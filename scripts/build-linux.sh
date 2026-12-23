@@ -3,8 +3,16 @@ set -eu
 
 cd "$(dirname "$0")/.."
 hash=$(./scripts/source-hash.sh)
-if ! rustup target list --installed | grep -Fxq x86_64-unknown-linux-musl; then
-	echo 'Install the Linux target: rustup target add x86_64-unknown-linux-musl' >&2
+has_target() {
+	libdir=$(rustc --print target-libdir --target x86_64-unknown-linux-musl 2>/dev/null) || return 1
+	for lib in "$libdir"/libstd-*.rlib; do
+		[ -f "$lib" ] && return 0
+	done
+	return 1
+}
+
+if ! has_target; then
+	echo 'Install the Linux target: rustup target add x86_64-unknown-linux-musl (or use devenv shell)' >&2
 	exit 1
 fi
 mkdir -p bin

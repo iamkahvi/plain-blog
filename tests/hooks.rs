@@ -84,8 +84,15 @@ impl Fixture {
             "#!/bin/sh\nset -eu\nprintf 'CARGO_TARGET_DIR=%s\\n' \"${CARGO_TARGET_DIR:-<unset>}\" >> \"$HOOK_LOG\"\necho BUILT >&2\ntarget_dir=${CARGO_TARGET_DIR:-target}\nmkdir -p \"$target_dir/x86_64-unknown-linux-musl/release\"\ncp src/main.rs \"$target_dir/x86_64-unknown-linux-musl/release/blog\"\n",
         );
         self.executable("fake-bin/cargo");
-        self.put("fake-bin/rustup", "#!/bin/sh\n[ \"$*\" = 'target list --installed' ] || exit 1\necho x86_64-unknown-linux-musl\n");
-        self.executable("fake-bin/rustup");
+        self.put("mock-musl-lib/libstd-mock.rlib", "");
+        self.put(
+            "fake-bin/rustc",
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = '--print target-libdir --target x86_64-unknown-linux-musl' ] || exit 1\nprintf '%s\\n' '{}'\n",
+                self.0.join("mock-musl-lib").display(),
+            ),
+        );
+        self.executable("fake-bin/rustc");
     }
 
     fn add_fake_cargo_to_path(&self, command: &mut Command) {

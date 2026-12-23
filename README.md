@@ -2,7 +2,7 @@
 
 ## Local preview
 
-Use stable Rust and Cargo. For production builds, install the Linux target with `rustup target add x86_64-unknown-linux-musl`. Use Node.js 22 or later for the JavaScript tests.
+Run `devenv shell` to use the pinned Rust toolchain, the Linux target, and Node.js. Without devenv, use stable Rust and Cargo, install the Linux target with `rustup target add x86_64-unknown-linux-musl`, and use Node.js 22 or later for the JavaScript tests.
 
 Start the local server:
 
